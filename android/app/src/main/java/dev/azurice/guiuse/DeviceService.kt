@@ -3,9 +3,13 @@
 package dev.azurice.guiuse
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -76,10 +80,31 @@ class DeviceService : AccessibilityService() {
     }
 
     override fun onInterrupt() = Unit
-    override fun onDestroy() {
+
+    private fun disconnected() {
         handler.removeCallbacksAndMessages(null)
         invalidateSnapshot?.invoke()
+        invalidateSnapshot = null
         if (AgentRuntime.accessibility === this) AgentRuntime.accessibility = null
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        disconnected()
+        return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        disconnected()
         super.onDestroy()
+    }
+
+    companion object {
+        fun isAccessGranted(context: Context): Boolean {
+            // AccessibilityManager's enabled-service list only includes bound services;
+            // read the user's setting so an enabled but disconnected service stays distinct.
+            val component = ComponentName(context, DeviceService::class.java)
+            return Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                ?.split(':')?.any { ComponentName.unflattenFromString(it) == component } == true
+        }
     }
 }

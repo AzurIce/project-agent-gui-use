@@ -15,12 +15,17 @@ object Methods {
     const val APP_LAUNCH = "app.launch"
     const val UI_SNAPSHOT = "ui.snapshot"
     const val UI_ACT = "ui.act"
+    const val UI_TAP = "ui.tap"
+    const val UI_DOUBLE_TAP = "ui.double_tap"
+    const val UI_LONG_PRESS = "ui.long_press"
+    const val UI_SWIPE = "ui.swipe"
+    const val UI_SCROLL = "ui.scroll"
     const val UI_GESTURE = "ui.gesture"
     const val UI_WAIT = "ui.wait"
     const val UI_SCREENSHOT = "ui.screenshot"
     const val NOTIFICATION_LIST = "notification.list"
     const val NOTIFICATION_REPLY = "notification.reply"
-    val ALL: Set<String> = setOf(APP_LIST, APP_LAUNCH, UI_SNAPSHOT, UI_ACT, UI_GESTURE, UI_WAIT, UI_SCREENSHOT, NOTIFICATION_LIST, NOTIFICATION_REPLY)
+    val ALL: Set<String> = setOf(APP_LIST, APP_LAUNCH, UI_SNAPSHOT, UI_ACT, UI_TAP, UI_DOUBLE_TAP, UI_LONG_PRESS, UI_SWIPE, UI_SCROLL, UI_GESTURE, UI_WAIT, UI_SCREENSHOT, NOTIFICATION_LIST, NOTIFICATION_REPLY)
 }
 
 /**
@@ -64,31 +69,37 @@ interface Device {
      * 读取当前窗口的节点树。
      *
      * `seq` 对应该次快照观察到的最后一个事件序号。
-     * 节点 id 只在本次快照内有效，跨快照需要按指纹重新匹配。
+     * 节点 id 只在本次快照内有效。通过 next 游标读取后续页不会更换 ID；
+     * 无游标读取新快照后，所有旧 ID/游标失效。分页不是重新观察当前 UI。
+     * flags 是布尔值对象（如 flags.editable），actions 才是字符串数组。
+     * activity 仅为尽力识别的声明类名；不得以其作为唯一页面判断依据。
+     * windows 包含当前应用的关联弹窗；各窗口都是独立的根，节点按 window_id 归属。
      *
      * ```json
      * {"filter": "actionable"}
      * ```
      *
      * ```json
-     * {"seq": 42, "package_name": "com.tencent.mm", "activity": ".ui.LauncherUI", "truncated": false, "nodes": []}
+     * {"seq":42,"package_name":"com.example.chat","activity":"","activity_reliable":false,"window_class":"android.widget.FrameLayout","screen":{"width":1080,"height":2400},"window":{"id":7,"window_type":1,"focused":true,"bounds":{"left":0,"top":0,"right":1080,"bottom":2350},"layer":0,"active":true,"parent_id":null,"title":"Chat"},"windows":[{"id":7,"window_type":1,"focused":true,"bounds":{"left":0,"top":0,"right":1080,"bottom":2350},"layer":0,"active":true,"parent_id":null,"title":"Chat"}],"truncated":false,"truncation_reasons":[],"next":null,"nodes":[]}
      * ```
-     * @param filter `actionable` 或 `all`，默认 `actionable`。
+     * @param filter actionable / all / visible / editable / scrollable / has_text，默认 visible。
      * @param maxNodes 节点上限，默认 800。
+     * @param cursor next 返回的分页游标；省略则捕获新快照。
      */
-    suspend fun uiSnapshot(filter: String? = null, maxNodes: Int? = null): UiSnapshotResult
+    suspend fun uiSnapshot(filter: String? = null, maxNodes: Int? = null, cursor: String? = null): UiSnapshotResult
 
     /**
      * 按节点执行语义动作。
      *
      * 节点动作不被支持时返回 `2002`，由调用方决定是否改用祖先节点或手势。
+     * accepted（以及兼容字段 changed）仅表示动作被接受，必须另行验证效果。
      *
      * ```json
      * {"node": "n7", "action": "click"}
      * ```
      *
      * ```json
-     * {"changed": true}
+     * {"accepted": true, "changed": true}
      * ```
      * @param action `click`、`long_click`、`set_text`、`clear_text`、`focus`、`scroll_forward`、`scroll_backward`、`select`。
      * @param text `set_text` 使用。
@@ -96,9 +107,42 @@ interface Device {
     suspend fun uiAct(node: String, action: String, text: String? = null): UiActResult
 
     /**
+     * 物理单击。node 与 x/y 二选一；node 使用当前可见区域的中心。
+     * performed 只表示派发完成，不是业务成功；之后用新快照验证。
+     */
+    suspend fun uiTap(node: String? = null, x: Int? = null, y: Int? = null): UiPointerResult
+
+    /**
+     * 物理双击：两次 50ms 接触，按下起点相隔默认 120ms，非同时多指。
+     * node 与 x/y 二选一。interval_ms 是两次按下的间隔（70–300ms），不是超时。
+     */
+    suspend fun uiDoubleTap(node: String? = null, x: Int? = null, y: Int? = null, intervalMs: Int? = null): UiPointerResult
+
+    /**
+     * 物理长按。node 与 x/y 二选一；默认至少 700ms，遵循系统长按时长。
+     * duration_ms 可为 400–10000ms。不要用两次语义 click 模拟双击。
+     */
+    suspend fun uiLongPress(node: String? = null, x: Int? = null, y: Int? = null, durationMs: Int? = null): UiPointerResult
+
+    /**
+     * 从 from 到 to 物理滑动，默认 350ms，duration_ms 为 50–10000ms。
+     * 两端必须在当前应用窗口与屏幕的交集中；坐标为整数。
+     */
+    suspend fun uiSwipe(from: GesturePoint, to: GesturePoint, durationMs: Int? = null): UiGestureResult
+
+    /**
+     * 对当前快照的可见滚动容器执行语义滚动；direction 为 up/down/left/right。
+     * pages 默认 1（1–20）；accepted 不是滚动后内容改变的证明。
+     */
+    suspend fun uiScroll(node: String, direction: String, pages: Int? = null): UiScrollResult
+
+    /**
      * 执行原始手势。
      *
+     * 低层逃生口。优先使用 tap/double_tap/long_press/swipe/scroll。
      * 同一手势最多 10 个 stroke，总时长不超过 60 秒。
+     * stroke.start_ms 默认 0：多个未指定 start_ms 的 stroke 同时发生，绝不是双击。
+     * points 是一次接触内的连续路径，重复点不产生第二次按下。timeout_ms 不控制手势速度。
      *
      * ```json
      * {"strokes": [{"points": [{"x": 540, "y": 1800}, {"x": 540, "y": 600}], "duration_ms": 300}]}
@@ -137,11 +181,13 @@ interface Device {
      * ```
      *
      * ```json
-     * {"mime": "image/png", "width": 540, "height": 1200, "bytes": 184320}
+     * {"mime":"image/png","width":540,"height":1200,"bytes":184320,"scope":"application","window_ids":[7],"bounds":{"left":0,"top":0,"right":1080,"bottom":2400}}
      * ```
      * @param maxWidth 缩放上限，默认不缩放。
+     * @param windowId 指定快照中的窗口；省略时 Android 14+ 合成当前应用及其关联弹窗，不包含其他应用。
+     * 显式窗口截图需要 Android 14+；截图返回 artifact 不代表模型能读取像素。
      */
-    suspend fun uiScreenshot(maxWidth: Int? = null): UiScreenshotInfo
+    suspend fun uiScreenshot(maxWidth: Int? = null, windowId: Int? = null): UiScreenshotInfo
 
     /**
      * 读取当前活跃通知。
@@ -189,11 +235,31 @@ object ProtocolDispatch {
             }
             Methods.UI_SNAPSHOT -> {
                 val decoded = json.decodeFromJsonElement<UiSnapshotParams>(params)
-                json.encodeToJsonElement(device.uiSnapshot(decoded.filter, decoded.max_nodes))
+                json.encodeToJsonElement(device.uiSnapshot(decoded.filter, decoded.max_nodes, decoded.cursor))
             }
             Methods.UI_ACT -> {
                 val decoded = json.decodeFromJsonElement<UiActParams>(params)
                 json.encodeToJsonElement(device.uiAct(decoded.node, decoded.action, decoded.text))
+            }
+            Methods.UI_TAP -> {
+                val decoded = json.decodeFromJsonElement<UiTapParams>(params)
+                json.encodeToJsonElement(device.uiTap(decoded.node, decoded.x, decoded.y))
+            }
+            Methods.UI_DOUBLE_TAP -> {
+                val decoded = json.decodeFromJsonElement<UiDoubleTapParams>(params)
+                json.encodeToJsonElement(device.uiDoubleTap(decoded.node, decoded.x, decoded.y, decoded.interval_ms))
+            }
+            Methods.UI_LONG_PRESS -> {
+                val decoded = json.decodeFromJsonElement<UiLongPressParams>(params)
+                json.encodeToJsonElement(device.uiLongPress(decoded.node, decoded.x, decoded.y, decoded.duration_ms))
+            }
+            Methods.UI_SWIPE -> {
+                val decoded = json.decodeFromJsonElement<UiSwipeParams>(params)
+                json.encodeToJsonElement(device.uiSwipe(decoded.from, decoded.to, decoded.duration_ms))
+            }
+            Methods.UI_SCROLL -> {
+                val decoded = json.decodeFromJsonElement<UiScrollParams>(params)
+                json.encodeToJsonElement(device.uiScroll(decoded.node, decoded.direction, decoded.pages))
             }
             Methods.UI_GESTURE -> {
                 val decoded = json.decodeFromJsonElement<UiGestureParams>(params)
@@ -205,7 +271,7 @@ object ProtocolDispatch {
             }
             Methods.UI_SCREENSHOT -> {
                 val decoded = json.decodeFromJsonElement<UiScreenshotParams>(params)
-                json.encodeToJsonElement(device.uiScreenshot(decoded.max_width))
+                json.encodeToJsonElement(device.uiScreenshot(decoded.max_width, decoded.window_id))
             }
             Methods.NOTIFICATION_LIST -> {
                 val decoded = json.decodeFromJsonElement<NotificationListParams>(params)

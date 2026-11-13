@@ -1,6 +1,7 @@
 package dev.azurice.guiuse
 
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
@@ -37,10 +38,13 @@ class MainActivity : Activity() {
             renderStatus()
         }
         column.addView(TextView(this).apply {
-            text = "USB 连接电脑后，直接运行 agent 命令即可自动配置连接。\n服务启动后可以退出此页面；电脑不在线时会等待并自动重连。"
+            text = "USB 连接电脑后，直接运行 agent 命令即可自动配置连接。\n服务以常驻通知运行，可以退出此页面；电脑不在线时会等待并自动重连。请允许通知显示及后台运行；前台服务仍可能受系统或厂商省电限制。"
         })
         button("无障碍权限") { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
         button("通知访问权限") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        button("服务通知显示设置") {
+            startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+        }
         button("后台与电池设置") { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
         button("打开本地测试页") { startActivity(Intent(this, DiagnosticsActivity::class.java)) }
         val advanced = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
@@ -79,7 +83,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (AgentSettings(this).serviceEnabled && !AgentRuntime.serviceRunning) ConnectionService.start(this)
+        if (AgentSettings(this).serviceEnabled) {
+            if (!AgentRuntime.serviceRunning) ConnectionService.start(this)
+            NotificationService.ensureConnected(this)
+        }
         handler.post(refresh)
     }
     override fun onPause() { handler.removeCallbacks(refresh); super.onPause() }
@@ -92,7 +99,20 @@ class MainActivity : Activity() {
             AgentRuntime.connectionStatus == "Connected" -> "服务运行中 · 已连接电脑"
             else -> "服务运行中 · 等待电脑"
         }
-        status.text = "$state\n无障碍：${if (AgentRuntime.accessibility != null) "已启用" else "未启用"}    通知访问：${if (AgentRuntime.notifications != null) "已启用" else "未启用"}"
+        val accessibility = when {
+            !DeviceService.isAccessGranted(this) -> "未授权"
+            AgentRuntime.accessibility == null -> "已授权 · 服务未连接"
+            else -> "已连接"
+        }
+        val notifications = when {
+            !NotificationService.isAccessGranted(this) -> "未授权"
+            AgentRuntime.notifications == null -> "已授权 · 等待监听服务连接"
+            else -> "已连接"
+        }
+        val manager = getSystemService(NotificationManager::class.java)
+        val notificationVisible = manager.areNotificationsEnabled() &&
+            manager.getNotificationChannel(ConnectionService.CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+        status.text = "$state\n无障碍：$accessibility\n通知访问：$notifications\n服务通知：${if (notificationVisible) "允许显示" else "显示已关闭，请在系统通知设置中开启"}"
         toggle.text = if (settings.serviceEnabled) "停止服务" else "启动服务"
     }
 }

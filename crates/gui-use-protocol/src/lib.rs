@@ -180,6 +180,33 @@ pub struct Node {
     pub bounds: Bounds,
     pub flags: NodeFlags,
     pub actions: Vec<String>,
+    /// 是否由 Android 报告为可见，且具有与窗口/屏幕相交的非空区域。
+    pub visible: bool,
+    pub visible_bounds: Option<Bounds>,
+    /// 可见且 enabled 时提供；物理坐标，已取整。不保证未被其他窗口遮挡。
+    pub tap_point: Option<GesturePoint>,
+    pub depth: i32,
+    pub window_id: i32,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ScreenInfo {
+    pub width: i32,
+    pub height: i32,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct WindowInfo {
+    pub id: i32,
+    pub window_type: i32,
+    pub focused: bool,
+    pub bounds: Bounds,
+    pub layer: i32,
+    pub active: bool,
+    pub parent_id: Option<i32>,
+    pub title: Option<String>,
 }
 
 #[typeshare]
@@ -190,12 +217,44 @@ pub struct UiSnapshotResult {
     pub activity: String,
     pub truncated: bool,
     pub nodes: Vec<Node>,
+    pub screen: ScreenInfo,
+    pub window: WindowInfo,
+    /// 当前前台应用的关联窗口，按 layer 从高到低；包含非焦点弹窗，不包含其他应用/输入法。
+    pub windows: Vec<WindowInfo>,
+    /// 最近无障碍窗口事件的 className，可能是 Widget，不是可靠页面身份。
+    pub window_class: String,
+    /// 非特权观察不能保证 Activity 身份；请按节点特征判断页面。
+    pub activity_reliable: bool,
+    /// 后续页复用同一快照及节点 ID；新的无游标快照使旧 ID/游标失效。
+    pub next: Option<String>,
+    /// page_size / node_limit / depth_limit / text_limit。
+    pub truncation_reasons: Vec<String>,
 }
 
 #[typeshare]
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct UiActResult {
+    /// performAction 的返回值，不是业务完成或界面差分。
+    pub accepted: bool,
+    /// accepted 的兼容别名；不表示实际界面改变。
     pub changed: bool,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiPointerResult {
+    /// 仅表示手势派发完成，不代表业务目标已达成。
+    pub performed: bool,
+    pub node: Option<String>,
+    pub point: GesturePoint,
+}
+
+#[typeshare]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct UiScrollResult {
+    pub accepted: bool,
+    pub pages_requested: i32,
+    pub pages_accepted: i32,
 }
 
 #[typeshare]
@@ -232,6 +291,11 @@ pub struct UiScreenshotInfo {
     pub width: i32,
     pub height: i32,
     pub bytes: i32,
+    /// application 为同应用关联窗口的合成图；window 为指定窗口；display 为旧系统回退。
+    pub scope: String,
+    pub window_ids: Vec<i32>,
+    /// 原始物理屏幕坐标范围；缩放图片坐标映射需要使用此区域和 width/height。
+    pub bounds: Bounds,
 }
 
 // ---------------------------------------------------------------- 通知
@@ -311,33 +375,40 @@ pub trait Device {
     /// 读取当前窗口的节点树。
     ///
     /// `seq` 对应该次快照观察到的最后一个事件序号。
-    /// 节点 id 只在本次快照内有效，跨快照需要按指纹重新匹配。
+    /// 节点 id 只在本次快照内有效。通过 next 游标读取后续页不会更换 ID；
+    /// 无游标读取新快照后，所有旧 ID/游标失效。分页不是重新观察当前 UI。
+    /// flags 是布尔值对象（如 flags.editable），actions 才是字符串数组。
+    /// activity 仅为尽力识别的声明类名；不得以其作为唯一页面判断依据。
+    /// windows 包含当前应用的关联弹窗；各窗口都是独立的根，节点按 window_id 归属。
     ///
     /// ```json
     /// {"filter": "actionable"}
     /// ```
     ///
     /// ```json
-    /// {"seq": 42, "package_name": "com.tencent.mm", "activity": ".ui.LauncherUI", "truncated": false, "nodes": []}
+    /// {"seq":42,"package_name":"com.example.chat","activity":"","activity_reliable":false,"window_class":"android.widget.FrameLayout","screen":{"width":1080,"height":2400},"window":{"id":7,"window_type":1,"focused":true,"bounds":{"left":0,"top":0,"right":1080,"bottom":2350},"layer":0,"active":true,"parent_id":null,"title":"Chat"},"windows":[{"id":7,"window_type":1,"focused":true,"bounds":{"left":0,"top":0,"right":1080,"bottom":2350},"layer":0,"active":true,"parent_id":null,"title":"Chat"}],"truncated":false,"truncation_reasons":[],"next":null,"nodes":[]}
     /// ```
     #[rpc(name = "ui.snapshot")]
     async fn ui_snapshot(
-        /// `actionable` 或 `all`，默认 `actionable`。
+        /// actionable / all / visible / editable / scrollable / has_text，默认 visible。
         filter: Option<String>,
         /// 节点上限，默认 800。
         max_nodes: Option<i32>,
+        /// next 返回的分页游标；省略则捕获新快照。
+        cursor: Option<String>,
     ) -> UiSnapshotResult;
 
     /// 按节点执行语义动作。
     ///
     /// 节点动作不被支持时返回 `2002`，由调用方决定是否改用祖先节点或手势。
+    /// accepted（以及兼容字段 changed）仅表示动作被接受，必须另行验证效果。
     ///
     /// ```json
     /// {"node": "n7", "action": "click"}
     /// ```
     ///
     /// ```json
-    /// {"changed": true}
+    /// {"accepted": true, "changed": true}
     /// ```
     #[rpc(name = "ui.act")]
     async fn ui_act(
@@ -348,9 +419,51 @@ pub trait Device {
         text: Option<String>,
     ) -> UiActResult;
 
+    /// 物理单击。node 与 x/y 二选一；node 使用当前可见区域的中心。
+    /// performed 只表示派发完成，不是业务成功；之后用新快照验证。
+    #[rpc(name = "ui.tap")]
+    async fn ui_tap(node: Option<String>, x: Option<i32>, y: Option<i32>) -> UiPointerResult;
+
+    /// 物理双击：两次 50ms 接触，按下起点相隔默认 120ms，非同时多指。
+    /// node 与 x/y 二选一。interval_ms 是两次按下的间隔（70–300ms），不是超时。
+    #[rpc(name = "ui.double_tap")]
+    async fn ui_double_tap(
+        node: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+        interval_ms: Option<i32>,
+    ) -> UiPointerResult;
+
+    /// 物理长按。node 与 x/y 二选一；默认至少 700ms，遵循系统长按时长。
+    /// duration_ms 可为 400–10000ms。不要用两次语义 click 模拟双击。
+    #[rpc(name = "ui.long_press")]
+    async fn ui_long_press(
+        node: Option<String>,
+        x: Option<i32>,
+        y: Option<i32>,
+        duration_ms: Option<i32>,
+    ) -> UiPointerResult;
+
+    /// 从 from 到 to 物理滑动，默认 350ms，duration_ms 为 50–10000ms。
+    /// 两端必须在当前应用窗口与屏幕的交集中；坐标为整数。
+    #[rpc(name = "ui.swipe")]
+    async fn ui_swipe(
+        from: GesturePoint,
+        to: GesturePoint,
+        duration_ms: Option<i32>,
+    ) -> UiGestureResult;
+
+    /// 对当前快照的可见滚动容器执行语义滚动；direction 为 up/down/left/right。
+    /// pages 默认 1（1–20）；accepted 不是滚动后内容改变的证明。
+    #[rpc(name = "ui.scroll")]
+    async fn ui_scroll(node: String, direction: String, pages: Option<i32>) -> UiScrollResult;
+
     /// 执行原始手势。
     ///
+    /// 低层逃生口。优先使用 tap/double_tap/long_press/swipe/scroll。
     /// 同一手势最多 10 个 stroke，总时长不超过 60 秒。
+    /// stroke.start_ms 默认 0：多个未指定 start_ms 的 stroke 同时发生，绝不是双击。
+    /// points 是一次接触内的连续路径，重复点不产生第二次按下。timeout_ms 不控制手势速度。
     ///
     /// ```json
     /// {"strokes": [{"points": [{"x": 540, "y": 1800}, {"x": 540, "y": 600}], "duration_ms": 300}]}
@@ -391,12 +504,15 @@ pub trait Device {
     /// ```
     ///
     /// ```json
-    /// {"mime": "image/png", "width": 540, "height": 1200, "bytes": 184320}
+    /// {"mime":"image/png","width":540,"height":1200,"bytes":184320,"scope":"application","window_ids":[7],"bounds":{"left":0,"top":0,"right":1080,"bottom":2400}}
     /// ```
     #[rpc(name = "ui.screenshot")]
     async fn ui_screenshot(
         /// 缩放上限，默认不缩放。
         max_width: Option<i32>,
+        /// 指定快照中的窗口；省略时 Android 14+ 合成当前应用及其关联弹窗，不包含其他应用。
+        /// 显式窗口截图需要 Android 14+；截图返回 artifact 不代表模型能读取像素。
+        window_id: Option<i32>,
     ) -> UiScreenshotInfo;
 
     /// 读取当前活跃通知。

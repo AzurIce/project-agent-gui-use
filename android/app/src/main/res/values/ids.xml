@@ -6,4 +6,9 @@
     <item name="test_checkbox" type="id" />
     <item name="test_reply" type="id" />
     <item name="test_scroll" type="id" />
+    <item name="test_gesture_target" type="id" />
+    <item name="test_gesture_status" type="id" />
+    <item name="test_popup_open" type="id" />
+    <item name="test_popup_action" type="id" />
+    <item name="test_popup_status" type="id" />
 </resources>

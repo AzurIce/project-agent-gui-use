@@ -87,6 +87,13 @@ export interface Node {
 	bounds: Bounds;
 	flags: NodeFlags;
 	actions: string[];
+	/** 是否由 Android 报告为可见，且具有与窗口/屏幕相交的非空区域。 */
+	visible: boolean;
+	visible_bounds?: Bounds;
+	/** 可见且 enabled 时提供；物理坐标，已取整。不保证未被其他窗口遮挡。 */
+	tap_point?: GesturePoint;
+	depth: number;
+	window_id: number;
 }
 
 export interface NotificationAction {
@@ -136,6 +143,11 @@ export interface NotificationReplyResult {
 	sent: boolean;
 }
 
+export interface ScreenInfo {
+	width: number;
+	height: number;
+}
+
 export interface ScreenStateData {
 	on: boolean;
 	interactive: boolean;
@@ -151,6 +163,9 @@ export interface UiActParams {
 }
 
 export interface UiActResult {
+	/** performAction 的返回值，不是业务完成或界面差分。 */
+	accepted: boolean;
+	/** accepted 的兼容别名；不表示实际界面改变。 */
 	changed: boolean;
 }
 
@@ -158,6 +173,13 @@ export interface UiContentChangedData {
 	package_name: string;
 	activity: string;
 	kinds: string[];
+}
+
+export interface UiDoubleTapParams {
+	node?: string;
+	x?: number;
+	y?: number;
+	interval_ms?: number;
 }
 
 export interface UiGestureParams {
@@ -173,23 +195,72 @@ export interface UiIdleData {
 	since_seq: number;
 }
 
+export interface UiLongPressParams {
+	node?: string;
+	x?: number;
+	y?: number;
+	duration_ms?: number;
+}
+
+export interface UiPointerResult {
+	/** 仅表示手势派发完成，不代表业务目标已达成。 */
+	performed: boolean;
+	node?: string;
+	point: GesturePoint;
+}
+
 export interface UiScreenshotInfo {
 	mime: string;
 	width: number;
 	height: number;
 	bytes: number;
+	/** application 为同应用关联窗口的合成图；window 为指定窗口；display 为旧系统回退。 */
+	scope: string;
+	window_ids: number[];
+	/** 原始物理屏幕坐标范围；缩放图片坐标映射需要使用此区域和 width/height。 */
+	bounds: Bounds;
 }
 
 export interface UiScreenshotParams {
 	/** 缩放上限，默认不缩放。 */
 	max_width?: number;
+	/**
+	 * 指定快照中的窗口；省略时 Android 14+ 合成当前应用及其关联弹窗，不包含其他应用。
+	 * 显式窗口截图需要 Android 14+；截图返回 artifact 不代表模型能读取像素。
+	 */
+	window_id?: number;
+}
+
+export interface UiScrollParams {
+	node: string;
+	direction: string;
+	pages?: number;
+}
+
+export interface UiScrollResult {
+	accepted: boolean;
+	pages_requested: number;
+	pages_accepted: number;
 }
 
 export interface UiSnapshotParams {
-	/** `actionable` 或 `all`，默认 `actionable`。 */
+	/** actionable / all / visible / editable / scrollable / has_text，默认 visible。 */
 	filter?: string;
 	/** 节点上限，默认 800。 */
 	max_nodes?: number;
+	/** next 返回的分页游标；省略则捕获新快照。 */
+	cursor?: string;
+}
+
+export interface WindowInfo {
+	id: number;
+	window_type: number;
+	focused: boolean;
+	bounds: Bounds;
+	layer: number;
+	active: boolean;
+	parent_id?: number;
+	title?: string;
 }
 
 export interface UiSnapshotResult {
@@ -198,6 +269,30 @@ export interface UiSnapshotResult {
 	activity: string;
 	truncated: boolean;
 	nodes: Node[];
+	screen: ScreenInfo;
+	window: WindowInfo;
+	/** 当前前台应用的关联窗口，按 layer 从高到低；包含非焦点弹窗，不包含其他应用/输入法。 */
+	windows: WindowInfo[];
+	/** 最近无障碍窗口事件的 className，可能是 Widget，不是可靠页面身份。 */
+	window_class: string;
+	/** 非特权观察不能保证 Activity 身份；请按节点特征判断页面。 */
+	activity_reliable: boolean;
+	/** 后续页复用同一快照及节点 ID；新的无游标快照使旧 ID/游标失效。 */
+	next?: string;
+	/** page_size / node_limit / depth_limit / text_limit。 */
+	truncation_reasons: string[];
+}
+
+export interface UiSwipeParams {
+	from: GesturePoint;
+	to: GesturePoint;
+	duration_ms?: number;
+}
+
+export interface UiTapParams {
+	node?: string;
+	x?: number;
+	y?: number;
 }
 
 export interface UiTextChangedData {

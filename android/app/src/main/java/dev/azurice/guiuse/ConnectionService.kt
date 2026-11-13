@@ -37,6 +37,7 @@ import okio.ByteString.Companion.toByteString
 class ConnectionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var connection: Job? = null
+    private var listenerRecovery: Job? = null
     @Volatile private var activeSession: Session? = null
     private val retry = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private val network = object : ConnectivityManager.NetworkCallback() {
@@ -71,6 +72,14 @@ class ConnectionService : Service() {
         // Sticky recreation must respect an explicit stop, including process races.
         if (intent == null && !settings.serviceEnabled) { stopSelf(); return START_NOT_STICKY }
         settings.serviceEnabled = true
+        if (listenerRecovery?.isActive != true) {
+            listenerRecovery = scope.launch {
+                while (isActive) {
+                    NotificationService.ensureConnected(this@ConnectionService)
+                    delay(30_000)
+                }
+            }
+        }
         if (connection?.isActive == true) {
             if (intent?.action == ACTION_START) { activeSession?.cancel(); retry.trySend(Unit) }
             return START_STICKY

@@ -43,7 +43,9 @@ class DebugControlReceiver : BroadcastReceiver() {
             }
             "disconnect" -> ConnectionService.stop(context)
             "fixture" -> context.startActivity(Intent(context, DiagnosticsActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK).putExtra("sensitive", intent.getBooleanExtra("sensitive", false)))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                .putExtra("sensitive", intent.getBooleanExtra("sensitive", false))
+                .putExtra("popup_sensitive", intent.getBooleanExtra("popup_sensitive", false)))
             "post" -> TestNotifications.post(context)
             "cancel" -> TestNotifications.cancel(context)
             "clear" -> {

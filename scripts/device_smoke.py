@@ -144,6 +144,65 @@ class Smoke:
         self.results.append(name)
         print(f"PASS {name}", flush=True)
 
+    def check_ui_primitives(self):
+        self.call("ui.wait", {"until": "idle", "timeout_ms": 5000})
+        first = self.call("ui.snapshot", {"filter": "all", "max_nodes": 2})
+        assert first["screen"]["width"] > 0 and first["window"]["id"] >= 0
+        assert first["activity_reliable"] is False
+        assert first["next"] and "page_size" in first["truncation_reasons"]
+        nodes = list(first["nodes"])
+        page = first
+        while page["next"]:
+            page = self.call("ui.snapshot", {"cursor": page["next"], "max_nodes": 7})
+            assert page["seq"] == first["seq"] and page["window"] == first["window"]
+            nodes += page["nodes"]
+        assert len({node["id"] for node in nodes}) == len(nodes)
+        assert len({node["id"].split("-n")[0] for node in nodes}) == 1
+        invisible = next(node for node in nodes if not node["visible"])
+        assert invisible["tap_point"] is None and invisible["visible_bounds"] is None
+        self.call("ui.tap", {"node": invisible["id"]}, expected_error=2002)
+        old = first["next"]
+        visible = self.call("ui.snapshot", {"filter": "visible"})
+        assert all(node["visible"] and node["visible_bounds"] for node in visible["nodes"])
+        for node in visible["nodes"]:
+            if node["tap_point"]:
+                b, p = node["visible_bounds"], node["tap_point"]
+                assert b["left"] <= p["x"] < b["right"] and b["top"] <= p["y"] < b["bottom"]
+        self.call("ui.snapshot", {"cursor": old}, expected_error=2001)
+        editable = self.call("ui.snapshot", {"filter": "editable"})
+        assert editable["nodes"] and all(n["flags"]["editable"] for n in editable["nodes"])
+        self.record("stable snapshot pagination, cursor invalidation, visible geometry and typed filters")
+
+        target = self.node(self.snapshot(), "test_gesture_target")
+        assert self.call("ui.double_tap", {"node": target["id"]})["performed"]
+        self.wait(lambda: self.call("ui.wait", {"until": "text", "value": "double=1", "timeout_ms": 1000}))
+        target = self.node(self.snapshot(), "test_gesture_target")
+        assert self.call("ui.long_press", {"node": target["id"]})["performed"]
+        self.wait(lambda: self.call("ui.wait", {"until": "text", "value": "long=1", "timeout_ms": 1000}))
+        target = self.node(self.snapshot(), "test_gesture_target")
+        assert self.call("ui.tap", {"node": target["id"]})["performed"]
+        self.wait(lambda: self.call("ui.wait", {"until": "text", "value": "tap=1", "timeout_ms": 1000}))
+        self.record("physical double tap, long press and tap verified by independent GestureDetector counters")
+
+        scroll = self.node(self.call("ui.snapshot", {"filter": "scrollable"}), "test_scroll")
+        assert self.call("ui.scroll", {"node": scroll["id"], "direction": "down"})["accepted"]
+        self.call("ui.wait", {"until": "idle", "timeout_ms": 3000})
+        scroll = self.node(self.call("ui.snapshot", {"filter": "scrollable"}), "test_scroll")
+        assert self.call("ui.scroll", {"node": scroll["id"], "direction": "up"})["accepted"]
+        s = self.snapshot()
+        b = s["window"]["bounds"]
+        x = (b["left"] + b["right"]) // 2
+        assert self.call("ui.swipe", {"from": {"x": x, "y": b["bottom"] - 350}, "to": {"x": x, "y": b["top"] + 350}})["performed"]
+        self.call("ui.tap", {}, expected_error=-32602)
+        self.call("ui.tap", {"x": -1, "y": 10}, expected_error=-32602)
+        target = self.node(self.snapshot(), "test_scroll")
+        self.call("ui.double_tap", {"node": target["id"], "interval_ms": 0}, expected_error=-32602)
+        self.call("ui.tap", {"node": target["id"], "x": 10, "y": 10}, expected_error=-32602)
+        self.record("semantic scroll, bounded swipe and primitive parameter validation")
+        # All later fixture checks expect fresh input/counters at the top.
+        self.call("app.launch", {"package_name": PACKAGE, "activity": ".DiagnosticsActivity"})
+        self.wait(lambda: self.node(self.snapshot(), "test_counter")["text"] == "Count: 0")
+
     def check_ptc_agent(self, device_id):
         agent = ROOT / "target/debug/gui-use-agent"
         command = [str(agent), "--state-dir", str(self.directory), "--device", device_id]
@@ -167,6 +226,60 @@ class Smoke:
         print("PTC byte counts:", json.dumps(result["stats"]), flush=True)
         self.record("isolated PTC runtime, batched real-device actions, compact evidence and read-only enforcement")
 
+    def check_popup_windows(self):
+        opener = self.node(self.snapshot(), "test_popup_open")
+        assert self.call("ui.tap", {"node": opener["id"]})["performed"]
+        self.call("ui.wait", {"until": "text", "value": "Independent popup menu", "timeout_ms": 3000})
+        self.call("ui.wait", {"until": "idle", "timeout_ms": 3000})
+        current = self.call("ui.snapshot", {"filter": "visible"})
+        popup = next(w for w in current["windows"] if w["id"] != current["window"]["id"])
+        assert not popup["focused"] and popup["layer"] > current["window"]["layer"]
+        assert popup["parent_id"] == current["window"]["id"]
+        action = self.node(current, "test_popup_action")
+        assert action["window_id"] == popup["id"] and action["tap_point"]
+        # Capture both forms: default application composite and one popup in isolation.
+        for params, scope in [({"max_width": 320}, "application"), ({"window_id": popup["id"], "max_width": 320}, "window")]:
+            shot = self.control("ui.screenshot", params)
+            assert "error" not in shot, shot
+            assert shot["result"]["scope"] == scope and popup["id"] in shot["result"]["window_ids"]
+            png = base64.b64decode(shot["binary"])
+            assert png.startswith(b"\x89PNG\r\n\x1a\n")
+            assert struct.unpack(">II", png[16:24]) == (shot["result"]["width"], shot["result"]["height"])
+            time.sleep(0.4)
+        self.call("ui.screenshot", {"window_id": -999}, expected_error=2001)
+        # Semantic actions in nonfocused windows must work, not just raw coordinates.
+        assert self.call("ui.act", {"node": action["id"], "action": "click"})["accepted"]
+        self.call("ui.wait", {"until": "text", "value": "Popup: chosen locally", "timeout_ms": 3000})
+        self.call("ui.tap", {"node": action["id"]}, expected_error=2001)
+        opener = self.node(self.snapshot(), "test_popup_open")
+        self.call("ui.tap", {"node": opener["id"]})
+        self.call("ui.wait", {"until": "idle", "timeout_ms": 3000})
+        page = self.call("ui.snapshot", {"filter": "visible", "max_nodes": 1})
+        cursor = page["next"]
+        nodes = list(page["nodes"])
+        while page["next"]:
+            page = self.call("ui.snapshot", {"cursor": page["next"], "max_nodes": 20})
+            nodes += page["nodes"]
+        action = self.node({"nodes": nodes}, "test_popup_action")
+        assert self.call("ui.tap", {"node": action["id"]})["performed"]
+        self.call("ui.snapshot", {"cursor": cursor}, expected_error=2001)
+        self.record("nonfocused popup enumeration, semantic/physical targeting, multiwindow paging and application/window screenshots")
+
+        self.debug("fixture", popup_sensitive=True)
+        def sensitive_fixture_opener():
+            snapshot = self.snapshot()
+            if snapshot["window"]["id"] == current["window"]["id"]:
+                return None
+            return self.node(snapshot, "test_popup_open")
+        opener = self.wait(sensitive_fixture_opener)
+        self.call("ui.tap", {"node": opener["id"]})
+        self.wait(lambda: self.control("ui.snapshot").get("error", {}).get("code") == 2003)
+        self.call("ui.screenshot", expected_error=2003)
+        self.call("ui.tap", {"x": 10, "y": 400}, expected_error=2003)
+        self.debug("fixture")
+        self.wait(lambda: self.snapshot())
+        self.record("password fields in nonfocused popup block observations, screenshots and gestures")
+
     def check_service_lifecycle(self):
         self.shell("input", "keyevent", "KEYCODE_HOME")
         assert "apps" in self.call("app.list")
@@ -180,6 +293,8 @@ class Smoke:
         self.wait(lambda: self.control("host.devices").get("result"), timeout=60)
         assert "apps" in self.call("app.list")
         self.record("sticky foreground service and connection recover after owned process death")
+        self.wait(lambda: "notifications" in self.call("notification.list"), timeout=60)
+        self.record("notification listener recovers after process death without toggling access")
         self.debug("stop-action")
         self.wait(lambda: not self.control("host.devices")["result"])
         prefs = self.adb("exec-out", "run-as", PACKAGE, "cat", "shared_prefs/connection.xml")
@@ -188,6 +303,7 @@ class Smoke:
         assert not self.control("host.devices")["result"]
         self.debug("start")
         self.wait(lambda: self.control("host.devices").get("result"))
+        self.wait(lambda: "notifications" in self.call("notification.list"), timeout=60)
         self.record("explicit service stop persists and explicit start reconnects")
 
     def check_usb_bootstrap(self):
@@ -282,6 +398,9 @@ class Smoke:
             snapshot = self.wait(lambda: (s if any((n.get("view_id") or "").endswith("/test_input") for n in s["nodes"]) else None) if (s := self.snapshot()) else None,
                 recover=lambda: self.call("app.launch", {"package_name": PACKAGE, "activity": ".DiagnosticsActivity"}))
             self.record("launch and live accessibility snapshot")
+            self.check_ui_primitives()
+            self.check_popup_windows()
+            snapshot = self.snapshot()
             initial_input = self.node(snapshot, "test_input")
             old_input = initial_input["id"]
             if not initial_input["flags"]["focused"]:

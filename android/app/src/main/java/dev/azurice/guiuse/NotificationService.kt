@@ -1,11 +1,16 @@
 package dev.azurice.guiuse
 
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.RemoteInput
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import dev.azurice.guiuse.protocol.NotificationAction
 import dev.azurice.guiuse.protocol.NotificationInfo
 import dev.azurice.guiuse.protocol.NotificationPostedData
@@ -14,9 +19,17 @@ import dev.azurice.guiuse.protocol.ProtocolEvents
 import java.time.Instant
 
 class NotificationService : NotificationListenerService() {
-    override fun onListenerConnected() { AgentRuntime.notifications = this }
-    override fun onListenerDisconnected() { if (AgentRuntime.notifications === this) AgentRuntime.notifications = null }
-    override fun onDestroy() { onListenerDisconnected(); super.onDestroy() }
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        AgentRuntime.notifications = this
+        recovery.reset()
+    }
+
+    override fun onListenerDisconnected() {
+        super.onListenerDisconnected()
+        if (AgentRuntime.notifications === this) AgentRuntime.notifications = null
+        if (AgentSettings(this).serviceEnabled) ensureConnected(this)
+    }
 
     private fun visible(sbn: StatusBarNotification): Boolean =
         sbn.notification.channelId != ConnectionService.CHANNEL &&
@@ -68,5 +81,23 @@ class NotificationService : NotificationListenerService() {
         RemoteInput.setResultsSource(intent, RemoteInput.SOURCE_FREE_FORM_INPUT)
         try { action.actionIntent.send(this, 0, intent) }
         catch (_: android.app.PendingIntent.CanceledException) { throw DeviceRpcException(2001, "Reply action expired") }
+    }
+
+    companion object {
+        private val recovery = ListenerRecovery()
+
+        fun isAccessGranted(context: Context): Boolean =
+            context.getSystemService(NotificationManager::class.java)
+                .isNotificationListenerAccessGranted(ComponentName(context, NotificationService::class.java))
+
+        /** Call on the main thread; requesting a bind never changes the user's permission. */
+        fun ensureConnected(context: Context) {
+            if (!recovery.shouldRequest(isAccessGranted(context), AgentRuntime.notifications != null, SystemClock.elapsedRealtime())) return
+            try {
+                requestRebind(ComponentName(context, NotificationService::class.java))
+            } catch (error: RuntimeException) {
+                Log.w("GUIUse", "Unable to request notification listener rebind", error)
+            }
+        }
     }
 }

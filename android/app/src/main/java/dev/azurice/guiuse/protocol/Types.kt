@@ -104,7 +104,14 @@ data class Node (
 	val view_id: String? = null,
 	val bounds: Bounds,
 	val flags: NodeFlags,
-	val actions: List<String>
+	val actions: List<String>,
+	/// 是否由 Android 报告为可见，且具有与窗口/屏幕相交的非空区域。
+	val visible: Boolean,
+	val visible_bounds: Bounds? = null,
+	/// 可见且 enabled 时提供；物理坐标，已取整。不保证未被其他窗口遮挡。
+	val tap_point: GesturePoint? = null,
+	val depth: Int,
+	val window_id: Int
 )
 
 @Serializable
@@ -163,6 +170,12 @@ data class NotificationReplyResult (
 )
 
 @Serializable
+data class ScreenInfo (
+	val width: Int,
+	val height: Int
+)
+
+@Serializable
 data class ScreenStateData (
 	val on: Boolean,
 	val interactive: Boolean,
@@ -180,6 +193,9 @@ data class UiActParams (
 
 @Serializable
 data class UiActResult (
+	/// performAction 的返回值，不是业务完成或界面差分。
+	val accepted: Boolean,
+	/// accepted 的兼容别名；不表示实际界面改变。
 	val changed: Boolean
 )
 
@@ -188,6 +204,14 @@ data class UiContentChangedData (
 	val package_name: String,
 	val activity: String,
 	val kinds: List<String>
+)
+
+@Serializable
+data class UiDoubleTapParams (
+	val node: String? = null,
+	val x: Int? = null,
+	val y: Int? = null,
+	val interval_ms: Int? = null
 )
 
 @Serializable
@@ -207,25 +231,77 @@ data class UiIdleData (
 )
 
 @Serializable
+data class UiLongPressParams (
+	val node: String? = null,
+	val x: Int? = null,
+	val y: Int? = null,
+	val duration_ms: Int? = null
+)
+
+@Serializable
+data class UiPointerResult (
+	/// 仅表示手势派发完成，不代表业务目标已达成。
+	val performed: Boolean,
+	val node: String? = null,
+	val point: GesturePoint
+)
+
+@Serializable
 data class UiScreenshotInfo (
 	val mime: String,
 	val width: Int,
 	val height: Int,
-	val bytes: Int
+	val bytes: Int,
+	/// application 为同应用关联窗口的合成图；window 为指定窗口；display 为旧系统回退。
+	val scope: String,
+	val window_ids: List<Int>,
+	/// 原始物理屏幕坐标范围；缩放图片坐标映射需要使用此区域和 width/height。
+	val bounds: Bounds
 )
 
 @Serializable
 data class UiScreenshotParams (
 	/// 缩放上限，默认不缩放。
-	val max_width: Int? = null
+	val max_width: Int? = null,
+	/// 指定快照中的窗口；省略时 Android 14+ 合成当前应用及其关联弹窗，不包含其他应用。
+	/// 显式窗口截图需要 Android 14+；截图返回 artifact 不代表模型能读取像素。
+	val window_id: Int? = null
+)
+
+@Serializable
+data class UiScrollParams (
+	val node: String,
+	val direction: String,
+	val pages: Int? = null
+)
+
+@Serializable
+data class UiScrollResult (
+	val accepted: Boolean,
+	val pages_requested: Int,
+	val pages_accepted: Int
 )
 
 @Serializable
 data class UiSnapshotParams (
-	/// `actionable` 或 `all`，默认 `actionable`。
+	/// actionable / all / visible / editable / scrollable / has_text，默认 visible。
 	val filter: String? = null,
 	/// 节点上限，默认 800。
-	val max_nodes: Int? = null
+	val max_nodes: Int? = null,
+	/// next 返回的分页游标；省略则捕获新快照。
+	val cursor: String? = null
+)
+
+@Serializable
+data class WindowInfo (
+	val id: Int,
+	val window_type: Int,
+	val focused: Boolean,
+	val bounds: Bounds,
+	val layer: Int,
+	val active: Boolean,
+	val parent_id: Int? = null,
+	val title: String? = null
 )
 
 @Serializable
@@ -234,7 +310,33 @@ data class UiSnapshotResult (
 	val package_name: String,
 	val activity: String,
 	val truncated: Boolean,
-	val nodes: List<Node>
+	val nodes: List<Node>,
+	val screen: ScreenInfo,
+	val window: WindowInfo,
+	/// 当前前台应用的关联窗口，按 layer 从高到低；包含非焦点弹窗，不包含其他应用/输入法。
+	val windows: List<WindowInfo>,
+	/// 最近无障碍窗口事件的 className，可能是 Widget，不是可靠页面身份。
+	val window_class: String,
+	/// 非特权观察不能保证 Activity 身份；请按节点特征判断页面。
+	val activity_reliable: Boolean,
+	/// 后续页复用同一快照及节点 ID；新的无游标快照使旧 ID/游标失效。
+	val next: String? = null,
+	/// page_size / node_limit / depth_limit / text_limit。
+	val truncation_reasons: List<String>
+)
+
+@Serializable
+data class UiSwipeParams (
+	val from: GesturePoint,
+	val to: GesturePoint,
+	val duration_ms: Int? = null
+)
+
+@Serializable
+data class UiTapParams (
+	val node: String? = null,
+	val x: Int? = null,
+	val y: Int? = null
 )
 
 @Serializable
