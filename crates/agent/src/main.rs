@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -31,6 +32,9 @@ struct Args {
     allow_notification_reply: bool,
     #[arg(long, global = true, default_value_t = 30000)]
     code_timeout_ms: u64,
+    /// Record full model/tool payloads and timings as private JSONL. Creates a new file; may contain sensitive content.
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
@@ -82,12 +86,31 @@ fn main() -> Result<()> {
     if matches!(args.command, Action::PtcWorker) {
         return worker::run();
     }
-    gui_use_agent::logging::init();
-    tokio::runtime::Builder::new_multi_thread()
+    gui_use_agent::logging::init(args.log_file.as_deref())?;
+    let started = Instant::now();
+    let session = tracing::info_span!("agent_session", session_id = %format!("{}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis(), std::process::id()));
+    let _entered = session.enter();
+    if let Some(path) = &args.log_file {
+        tracing::warn!(path = %path.display(), "详细日志已启用，包含模型请求、推理和界面正文；请勿公开分享");
+    }
+    tracing::info!(event = "session.started", "Agent session started");
+    let result = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?
-        .block_on(run(args))
+        .block_on(run(args));
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match &result {
+        Ok(()) => tracing::info!(
+            event = "session.completed",
+            elapsed_ms,
+            "Agent session completed"
+        ),
+        Err(error) => {
+            tracing::error!(event = "session.failed", elapsed_ms, error = %error, "Agent session failed or interrupted")
+        }
+    }
+    result
 }
 
 async fn run(args: Args) -> Result<()> {

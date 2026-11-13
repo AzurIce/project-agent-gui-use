@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
+use crate::logging::{RECORD_TARGET, redacted};
 use crate::{
     api,
     executor::Executor,
@@ -57,6 +58,7 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
                 "Explicit --max-steps limit reached ({max}); task is not reported as complete"
             );
         }
+        append_reports(&mut messages, &runtime, &mut outcome);
         append_events(&mut messages, runtime.drain_events(), &mut outcome);
         update_stats(&runtime, &mut outcome);
         let step = outcome.steps + 1;
@@ -68,8 +70,6 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
             .await?;
         outcome.steps = step;
         add_usage(&mut outcome.usage, &response["usage"]);
-        let late_events = runtime.pending_events();
-        let has_late_events = !late_events.events.is_empty() || late_events.reconcile_required;
         let message = &response["choices"][0]["message"];
         ensure!(message["role"] == "assistant", "Expected assistant role");
         let calls = message["tool_calls"]
@@ -87,10 +87,18 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
             );
             let active = runtime.active();
             let unobserved = runtime.unobserved_tasks();
-            if active.is_some() || !unobserved.is_empty() || has_late_events {
+            if active.is_some() || !unobserved.is_empty() {
                 messages.push(message.clone());
+                if let Some(id) = active {
+                    let status = runtime.wait_task(&id, 30000).await?;
+                    let content =
+                        json!({"type":"runtime.task_reports","tasks":[status]}).to_string();
+                    outcome.tool_result_bytes += content.len();
+                    messages.push(json!({"role":"user","content":content}));
+                }
+                append_reports(&mut messages, &runtime, &mut outcome);
                 append_events(&mut messages, runtime.drain_events(), &mut outcome);
-                messages.push(json!({"role":"user","content":json!({"type":"runtime.pending","active_task":active,"unobserved_tasks":unobserved,"notice":"The turn is not finished. Handle new observations, wait for active tasks, and read terminal reports with task_status before answering."}).to_string()}));
+                messages.push(json!({"role":"user","content":"The turn is not finished. Inspect the task report just delivered (or use task_status if still running), then verify the goal before answering."}));
                 tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 0,
                     elapsed_ms = step_started.elapsed().as_millis() as u64, "Final answer deferred for pending work or observations");
                 continue;
@@ -99,6 +107,7 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
             outcome.answer = answer.into();
             tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 0,
                 elapsed_ms = step_started.elapsed().as_millis() as u64, "Step completed; turn finished");
+            tracing::debug!(target: RECORD_TARGET, event = "turn.result", outcome = %redacted(&serde_json::to_value(&outcome)?), "Agent turn result");
             return Ok(outcome);
         };
         ensure!(
@@ -111,13 +120,13 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
             "Only one runtime tool call per step is supported; nothing was executed"
         );
         let call = &calls[0];
+        let tool_started = std::time::Instant::now();
+        tracing::debug!(target: RECORD_TARGET, parent: &step_span, event = "tool.request",
+            call = %redacted(call), "Model tool call");
         let name = call["function"]["name"].as_str().unwrap_or("");
         ensure!(
             call["type"] == "function"
-                && matches!(
-                    name,
-                    "android_code" | "task_status" | "task_cancel" | "events_wait"
-                ),
+                && matches!(name, "android_code" | "task_status" | "task_cancel"),
             "Unknown tool; nothing was executed"
         );
         let id = call["id"]
@@ -144,6 +153,9 @@ pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) 
             .instrument(step_span.clone())
             .await;
         let result = serde_json::to_string(&result)?;
+        tracing::debug!(target: RECORD_TARGET, parent: &step_span, event = "tool.response", tool_call_id = id,
+            elapsed_ms = tool_started.elapsed().as_millis() as u64,
+            body = %redacted(&serde_json::from_str::<serde_json::Value>(&result)?), "Model-visible tool result");
         outcome.tool_result_bytes += result.len();
         update_stats(&runtime, &mut outcome);
         tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 1,
@@ -165,8 +177,29 @@ fn update_stats(runtime: &Runtime, outcome: &mut Outcome) {
 }
 
 fn append_events(messages: &mut Vec<Value>, batch: EventBatch, outcome: &mut Outcome) {
-    if !batch.events.is_empty() || batch.reconcile_required {
-        let content = json!({"type":"runtime.events","cursor":batch.cursor,"events":batch.events,"reconcile_required":batch.reconcile_required}).to_string();
+    let mut events = Vec::new();
+    for event in batch.events {
+        // Completion reports have their own delivery path; idle does not carry
+        // a new decision. Coalesce repetitive UI observations within the batch.
+        if event.source == "task" || event.kind == "ui.idle" {
+            continue;
+        }
+        if event.kind.starts_with("ui.") {
+            events.retain(|old: &crate::runtime::Event| old.kind != event.kind);
+        }
+        events.push(event);
+    }
+    if !events.is_empty() || batch.reconcile_required {
+        let content = json!({"type":"runtime.events","cursor":batch.cursor,"events":events,"reconcile_required":batch.reconcile_required}).to_string();
+        outcome.tool_result_bytes += content.len();
+        messages.push(json!({"role":"user","content":content}));
+    }
+}
+
+fn append_reports(messages: &mut Vec<Value>, runtime: &Runtime, outcome: &mut Outcome) {
+    let tasks = runtime.take_reports();
+    if !tasks.is_empty() {
+        let content = json!({"type":"runtime.task_reports","tasks":tasks}).to_string();
         outcome.tool_result_bytes += content.len();
         messages.push(json!({"role":"user","content":content}));
     }

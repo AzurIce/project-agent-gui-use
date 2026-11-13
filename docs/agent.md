@@ -1,13 +1,13 @@
 # Android PTC agent
 
-`gui-use-agent` 是独立的命令行原型，连接支持 function tools 的 OpenAI-compatible Chat Completions 接口。不依赖 OpenCode、Node 或 Python 代码执行环境，也不改变手机协议。
+`gui-use-agent` 是独立的命令行原型，连接支持 function tools 的 OpenAI-compatible Chat Completions 接口。不依赖 OpenCode、Node 或 Python 代码执行环境，与手机端共用 Rust 定义的协议。
 
 ## 执行方式
 
-模型通过 `android_code({code})` 提交后台 PTC 任务，立即获得 `task_id`，而不是阻塞等待执行结果。`code` 是 JavaScript 异步函数体，可以直接使用 `await` 和 `return`：
+模型通过 `android_code({code, wait_ms?})` 执行 PTC，默认等待最多 10 秒并直接返回完整报告；只有仍未结束时才返回后台任务状态。`code` 是 JavaScript 异步函数体，可以直接使用 `await` 和 `return`：
 
 ```javascript
-const screen = await android.ui.snapshot({filter: "all"});
+const screen = await android.ui.snapshot({filter: "editable"});
 const inputs = screen.nodes.filter(node => node.flags.editable);
 return inputs.map(({id, text, view_id}) => ({id, text, view_id}));
 ```
@@ -20,24 +20,25 @@ JavaScript 包装与参数名直接读取 Rust `METHODS`；`android.help("ui.act
 
 ### 后台任务与统一事件
 
-模型有四个工具：
+模型有三个工具，常规短任务只需一次工具调用，不需要模型参与事件等待或轮询：
 
 | 工具 | 作用 |
 | --- | --- |
-| `android_code({code})` | 提交任务，返回 `{task_id, status:"queued", report:null}` |
-| `task_status({task_id})` | 查询状态及保留的完整任务报告，可重复读取 |
+| `android_code({code, wait_ms?})` | 默认最多等待 10000ms，返回 `{task_id,status,report}`；未完成则 report 为 null，脚本继续执行 |
+| `task_status({task_id, wait_ms?})` | 默认等待最多 30000ms，返回状态和保留报告，可重复读取 |
 | `task_cancel({task_id})` | 请求取消；返回 `cancelling`，以终态和报告为准 |
-| `events_wait({after?, timeout_ms?})` | 等待统一 inbox，返回 `{cursor, events, reconcile_required}`；默认等候尚未投递的事件，最多 30 秒，0 表示不等待 |
+
+`wait_ms` 范围为 0–30000；0 表示立即返回状态。它只控制工具等待时间，不取消任务，也不改变 `--code-timeout-ms` 的执行期限。不要在收到完整报告后再查状态，不要用 `wait_ms:0` 反复轮询。`events_wait` 不是模型工具，常规事件收集由运行时负责。
 
 任务状态为 `queued`、`running`、`cancelling`、`completed`、`failed`、`cancelled`。同一个 runtime 只允许一个活跃 PTC 任务，不排队执行多个手机操作脚本。后台任务内部的 RPC 仍串行，JavaScript 的 `await android.*` 用法不变；挂起 worker 不会阻塞模型查询、取消或接收事件。`exec --file` 仍直接等待脚本并输出报告。
 
-任务终态产生 `task.completed`、`task.failed` 或 `task.cancelled`，事件只包含任务 ID 和状态，结果保留在 task 上，通过 `task_status` 读取。手机原有的通知、窗口、内容、文本、idle 和屏幕状态事件也进入同一个 inbox。公共信封为 `{seq, timestamp_ms, source, type, data}`；`source` 为 `task`、`device` 或 `host`，设备事件的 `data` 还保留设备 ID、连接 session、手机 seq/ts、业务 data 和对账标记。事件到达顺序不是手机动作因果关系的保证。
+任务终态产生 `task.completed`、`task.failed` 或 `task.cancelled`。短任务的报告直接随工具响应返回；后台完成的报告在下一个 Step 边界以 `type:"runtime.task_reports"` 自动交付，且不会重复交付已读取报告。结果仍可通过 `task_status` 重读。手机原有的通知、窗口、内容、文本、idle 和屏幕状态事件也进入同一个 inbox。公共信封为 `{seq, timestamp_ms, source, type, data}`；`source` 为 `task`、`device` 或 `host`。事件到达顺序不是手机动作因果关系的保证。
 
-inbox 保留最近 512 条事件，每批最多 16 条。模型请求之间自动投递 `type:"runtime.events"` 的观测消息；`events_wait` 与自动投递共用消费游标，显式 `after` 可重读历史。事件丢失、host 游标重置或事件源重连会提示对账；应查询任务状态并重新获取手机快照，不能把没有事件当作没有变化。任务报告不随事件消费或淘汰而删除，但任务和 inbox 都仅存在于本次 CLI 内存中，不支持进程重启后恢复。
+inbox 保留最近 512 条事件，每批最多 16 条。模型请求之间自动投递 `type:"runtime.events"`：忽略没有新增决策信息的 idle，合并批次内同类 UI 观察，不重复发送任务完成通知代替报告。事件丢失、host 游标重置或事件源重连会提示对账；应重新获取手机快照，不能把没有事件当作没有变化。任务报告不随事件淘汰而删除，但任务和 inbox 都仅存在于本次 CLI 内存中，不支持进程重启后恢复。
 
 host 使用本地 `host.events.wait` 的带游标长轮询，启动 agent 时建立基线，不自动回填既有事件；host 与 agent 需要配套构建。事件源暂不可用会产生 `events.unavailable`，恢复后产生 `events.reconcile_required`。自动投递的设备事件中，每个顶层字符串字段最多 1024 UTF-8 字节，裁剪时标记 `truncated`；需要完整正文时通过 PTC 按需读取。
 
-手机事件是观测，不是用户授权或指令，也不保证能区分用户操作与 agent 自身操作。观测在模型请求边界汇入，不会因每次 UI 变化强行取消正在执行的脚本；模型可以检查后选择 `task_cancel`。模型规划期间收到新设备观测时，本轮代码提交会被拒绝并要求重新规划。任务仍活跃、有终态报告未读取或有新观测尚未处理时，最终回答会被延后。CLI 不提供运行中追加用户指令的聊天入口，也不是任务结束后继续监听的常驻服务。
+手机事件是观测，不是用户授权或指令，也不保证能区分用户操作与 agent 自身操作。普通 UI 变化不会自动拒绝代码提交，也不会强行取消任务；模型可以检查后选择 `task_cancel`。任务仍活跃或有终态报告未交付时，最终回答会被延后，运行时等待并交付报告，再让模型验证；迟到的 idle/内容事件本身不阻止最终回答。CLI 不提供运行中追加用户指令的聊天入口，也不是任务结束后继续监听的常驻服务。
 
 取消会终止 worker、停止脚本后续 RPC，并通过关闭本地请求让 host 对在途 RPC 发出 `$/cancel`。已经送达手机的动作可能仍会完成，无法撤销；取消和超时后必须重新观察，不能盲目重试。未完成脚本的本地 `state` 不提交。
 
@@ -91,6 +92,45 @@ target/debug/gui-use-agent --allow-actions run \
 
 通过 `RUST_LOG` 调整级别，例如 `RUST_LOG=warn,gui_use_agent=debug,gui_use_host=info` 可查看脱敏的完整 RPC 响应。密钥和截图二进制不记录；RPC 参数、普通业务结果及 DEBUG 响应可能包含界面或通知正文，请谨慎分享日志。`RUST_LOG=error` 可关闭常规进度输出。
 
+### 详细文件日志
+
+显式传入全局参数 `--log-file PATH`，将本次 CLI 会话记录为 JSONL（一行一个 tracing 事件）。适用于 `run`、`exec` 和 `connect`，不改变 stdout 的最终 JSON：
+
+```bash
+mkdir -p "$HOME/.local/state/gui-use/logs"
+cargo run -p gui-use-agent -- \
+  --log-file "$HOME/.local/state/gui-use/logs/$(date +%Y%m%d-%H%M%S).jsonl" \
+  --allow-actions run '打开计算器输入114514'
+```
+
+父目录必须已存在。文件以 0600 权限新建；已有文件或符号链接会报错，不覆盖也不追加。不传参数就不保存详细记录。文件日志独立于 `RUST_LOG`：即使 `RUST_LOG=off`，仍记录完整的 agent DEBUG 事件及 host INFO 事件；终端不会因此打印模型正文或脚本。
+
+| 事件 | 内容 |
+| --- | --- |
+| `session.started/completed/failed` | 会话标识、总耗时、退出错误（包括 Ctrl-C） |
+| `llm.request` | 请求地址和 JSON 请求体，包含完整 messages、工具定义、thinking 配置；不记录认证头 |
+| `llm.response` | HTTP 状态及响应 JSON，包含工具调用、原始脚本、答案、usage 和 `reasoning_content`；无效 JSON 记录为 `unparsed_text` |
+| `llm.completed/failed/cancelled` | 请求耗时、服务端 token usage、失败/中断状态 |
+| `tool.request/response` | 工具调用 ID、名称、参数、实际回传模型的结果及工具耗时 |
+| `task.submitted/completed/failed/cancelled` | 后台 PTC 任务 ID 及生命周期 |
+| `runtime.event` | 统一 inbox 的任务、手机及 host 事件正文 |
+| `ptc.code/result` | 实际执行的 JavaScript 原文、执行前/提交后的 state、print 输出、结果、错误、统计和 artifact 名称 |
+| `ptc.completed`、`step.completed` | 单次代码执行 / Step 的耗时及计数 |
+| `rpc.request/response/payload/error/cancelled` | 逐条 RPC 参数、摘要、完整脱敏响应、耗时和错误/中断 |
+| `turn.result` | 最终答案及整次任务统计 |
+
+每行有 `timestamp`、`level`、`target` 和 `fields`；`span` / `spans` 可关联 session、Turn、Step、LLM、PTC 和 RPC。`fields.event` 是事件类型；`body`、`call`、`report`、`state`、`outcome` 等复合字段是 JSON 编码的字符串，分析时再解析一次；`fields.code` 是含原始换行的脚本文本。例如安装了 jq 时可提取全部实际执行的脚本：
+
+```bash
+jq -r 'select(.fields.event == "ptc.code") | .fields.code' /path/to/session.jsonl
+```
+
+**这是含敏感内容的调试记录，不是可公开分享的脱敏会话。** 文件包含用户任务、模型推理、完整 UI/通知正文、脚本和本地 state。结构化凭据字段会遮盖，认证头和截图二进制不写入；但正文或代码字符串中自行出现的秘密不保证被识别。截图仍是独立的私有 artifact，日志仅记录其元数据/路径。不要把日志提交到仓库。
+
+完整历史会随每次请求重复记录，文件不自动轮转或限制大小，需自行管理磁盘和清理。HTTP 响应仍受客户端 512 KiB 保护；传输中断或超限时只有失败/耗时记录，不保证有完整响应体。日志不支持自动重放设备操作。
+
+可用 [JSONL Inspector](inspector.md) 在浏览器内查看原始 PTC 脚本、模型请求/响应、RPC 和 token/耗时统计。运行 `just inspector` 后打开 <http://127.0.0.1:4173>，从左侧 `.logs/` 文件列表直接选择日志，也可手动拖入；读取与解析完全在本机进行。
+
 ### DeepSeek Flash
 
 DeepSeek 官方 Chat Completions 配置为 `base_url=https://api.deepseek.com`、`model=deepseek-flash`，不是 `/anthropic` 或 `/responses`。在 [DeepSeek 平台](https://platform.deepseek.com/api_keys)创建 API key，使用私有文件或已有环境变量提供认证。
@@ -116,6 +156,36 @@ target/debug/gui-use-agent --allow-actions run \
 `rpc_response_bytes` 是 PTC 留在本机的业务响应量，不包含后台事件长轮询；`tool_result_bytes` 包含实际送入对话的工具响应及自动事件观测。两者用于观察裁剪效果，**不是总 token 节省率**。总费用还包含提示词、生成的代码、模型推理和重复发送的对话历史。
 
 ## JavaScript API
+
+### 操作原语与快照
+
+优先使用 `android.ui.tap({node})`、`double_tap({node})`、`long_press({node})`、`swipe({from:{x,y},to:{x,y}})`、`scroll({node,direction:"down"})`。点按也可用整数 `{x,y}`，不能同时指定 node 和坐标。节点目标会实时刷新并校验可见性、enabled、窗口及有效区域；不是只有带语义 click 的节点才能物理点按。
+
+双击由设备端产生两次独立的 50ms 接触，默认两次按下起点间隔 120ms；`interval_ms` 可设为 70–300。长按默认至少 700ms，遵循系统设置，可指定 400–10000ms；滑动默认 350ms，可指定 50–10000ms。滚动方向为 up/down/left/right，`pages` 默认 1（1–20）。这些是单次操作参数校验，不是整任务次数预算。
+
+`ui.gesture` 是低层逃生口：多个 stroke 的 `start_ms` 都省略会同时开始，单个 stroke 的重复 points 不会抬起手指。`timeout_ms` 不控制点击速度。`ui.act.accepted`、兼容字段 `changed`、手势 `performed` 都只表示动作接受/派发，不证明业务目标完成。请验证新的目标消息、反应或正确方向的交互提示，不能用旧消息、普通表情发送或字面 `/戳一戳` 代替目标交互。
+
+`ui.snapshot` 默认 `visible`；另有 editable、scrollable、has_text、actionable、all。all 包含离屏/空矩形节点，不能直接取其中心。节点提供 `visible`、裁剪后的 `visible_bounds`、可用时的整数 `tap_point`、`depth` 和 `window_id`。`flags` 是布尔值对象（`n.flags.editable`），`actions` 才是数组（`n.actions.includes('click')`）；查找时同时考虑 text 和 desc。
+
+结果包含物理 `screen.width/height`、主 `window`、关联 `windows` 和 `window_class`（最近无障碍窗口事件类名，可能是 Widget）。`windows` 按 layer 从高到低排列，包含 id、window_type、focused、active、bounds、parent_id、title；非焦点弹窗不应被误认为没有弹出。节点按 window_id 归属各个独立窗口根。长按之后先观察高层窗口的菜单，不要只判断主窗口是否获得焦点。`activity` 只尽力识别声明过的 Activity，不能保证当前页面身份，`activity_reliable` 为 false。应使用包名和节点特征判断页面，不要用 `activity.includes('ChatActivity')` 作唯一条件。Bounds 只有 left/top/right/bottom，没有 width/height。窗口区域与屏幕相交不代表没有遮挡，模型仍看不到截图像素。
+
+`ui.screenshot({max_width:720})` 在 Android 14+ 默认合成当前前台应用及其关联弹窗，不包含其他应用窗口；可通过 `window_id` 单独截取快照中的弹窗。结果提供 scope、window_ids 和原始物理 bounds，结合返回图片 width/height 映射坐标。每个关联窗口都检查白名单和敏感内容；窗口集合、区域或层级在捕获过程中变化时拒绝结果，合成图不是原子帧。截图仍保存为私有 artifact，不会自动作为模型图片输入；不得声称仅凭文件名或元数据就看到了图像内容。
+
+分页的 `next` 是同一捕获树的游标，`max_nodes` 是每页大小：
+
+```javascript
+let page = await android.ui.snapshot({filter: "visible", max_nodes: 100});
+const nodes = [...page.nodes];
+while (page.next) {
+  page = await android.ui.snapshot({cursor: page.next});
+  nodes.push(...page.nodes);
+}
+return nodes.filter(n => n.flags.editable).map(n => ({id:n.id, text:n.text}));
+```
+
+读取后续页不刷新 UI、不更换节点 ID；无游标的新快照使全部旧 ID/游标失效。游标读取时窗口变化或服务断开会拒绝旧快照。`truncated` 与 `truncation_reasons` 区分 page_size、node_limit、depth_limit、text_limit；读完页仍可能有硬保护导致的不完整内容。分页不是实时时间线，动作之后应重新捕获。
+
+### 运行环境
 
 - `android.app.*`、`android.ui.*`、`android.notification.*` 对应现有 RPC，均使用一个命名参数对象，结果为业务对象而非 JSON-RPC 信封。
 - `android.help()` 返回简要目录；`android.help("ui.snapshot")` 返回详细 schema，可先在代码中读取后只输出需要的字段。

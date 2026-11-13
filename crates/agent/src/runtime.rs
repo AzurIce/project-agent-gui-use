@@ -168,9 +168,11 @@ impl Runtime {
                             task.status = TaskStatus::Running;
                         }
                     }
+                    let task_span =
+                        tracing::info_span!(parent: &job.span, "task", task_id = %job.id);
                     let report = executor
                         .execute_cancellable(&job.code, &mut job.cancel)
-                        .instrument(job.span)
+                        .instrument(task_span)
                         .await;
                     let status = if report.cancelled {
                         TaskStatus::Cancelled
@@ -261,16 +263,8 @@ impl Runtime {
             "Code exceeds 32 KiB; no code executed"
         );
         let mut state = self.shared.state.lock().unwrap();
-        // Check under the same lock used to accept the task, not just when the
-        // model response arrived: a device event can race with argument parsing.
-        ensure!(
-            !state.batch(self.delivered).reconcile_required
-                && !state
-                    .events
-                    .iter()
-                    .any(|event| event.seq > self.delivered && event.source != "task"),
-            "Device observations arrived while planning; inspect the new events and replan before resubmitting; no code executed"
-        );
+        // Ordinary UI events often describe our own actions, animations or a delayed
+        // idle notification. They are observations, not automatic task invalidation.
         ensure!(
             state.active.is_none(),
             "A PTC task is still active; inspect or cancel it before submitting more code; no code executed"
@@ -314,6 +308,53 @@ impl Runtime {
         Ok(serde_json::to_value(task)?)
     }
 
+    /// Wait inside the runtime, not by spending model requests on status polling.
+    pub async fn wait_task(&self, id: &str, wait_ms: u64) -> Result<Value> {
+        ensure!(wait_ms <= 30000, "wait_ms must be 0..30000");
+        let wait = async {
+            loop {
+                let notified = self.shared.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let terminal = {
+                    let state = self.shared.state.lock().unwrap();
+                    state
+                        .tasks
+                        .get(id)
+                        .context("Unknown task_id")?
+                        .report
+                        .is_some()
+                };
+                if terminal {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                notified.await;
+            }
+        };
+        if let Ok(result) = tokio::time::timeout(Duration::from_millis(wait_ms), wait).await {
+            result?;
+        }
+        self.status(id)
+    }
+
+    /// A completed background report is automatically delivered at the next Step
+    /// boundary. A task event alone never marks its report as observed.
+    pub fn take_reports(&self) -> Vec<Value> {
+        let mut state = self.shared.state.lock().unwrap();
+        state
+            .tasks
+            .values_mut()
+            .filter_map(|task| {
+                if task.report.is_some() && !task.observed {
+                    task.observed = true;
+                    Some(serde_json::to_value(task).expect("serializable task"))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
     pub fn unobserved_tasks(&self) -> Vec<String> {
         self.shared
             .state
@@ -335,6 +376,9 @@ impl Runtime {
         ) {
             task.status = TaskStatus::Cancelling;
             let _ = task.cancel.send(true);
+        }
+        if task.report.is_some() {
+            task.observed = true;
         }
         Ok(serde_json::to_value(task)?)
     }
@@ -390,35 +434,30 @@ impl Runtime {
         #[serde(deny_unknown_fields)]
         struct Code {
             code: String,
+            wait_ms: Option<u64>,
         }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Id {
             task_id: String,
-        }
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Wait {
-            after: Option<u64>,
-            timeout_ms: Option<u64>,
+            wait_ms: Option<u64>,
         }
         let result: Result<Value> = async {
             match name {
                 "android_code" => {
                     let code: Code = serde_json::from_str(arguments).context(
-                        "Expected exactly {\"code\":\"JavaScript body\"}; no code executed",
+                        "Expected {\"code\":\"JavaScript body\",\"wait_ms\":optional integer}; no code executed",
                     )?;
-                    self.submit(code.code)
+                    let wait_ms = code.wait_ms.unwrap_or(10000);
+                    ensure!(wait_ms <= 30000, "wait_ms must be 0..30000; no code executed");
+                    let task = self.submit(code.code)?;
+                    self.wait_task(task["task_id"].as_str().expect("task id"), wait_ms).await
                 }
-                "task_status" => self.status(&serde_json::from_str::<Id>(arguments)?.task_id),
+                "task_status" => {
+                    let id: Id = serde_json::from_str(arguments)?;
+                    self.wait_task(&id.task_id, id.wait_ms.unwrap_or(30000)).await
+                }
                 "task_cancel" => self.cancel(&serde_json::from_str::<Id>(arguments)?.task_id),
-                "events_wait" => {
-                    let wait: Wait = serde_json::from_str(arguments)?;
-                    Ok(serde_json::to_value(
-                        self.wait_events(wait.after, wait.timeout_ms.unwrap_or(30000))
-                            .await?,
-                    )?)
-                }
                 _ => bail!("Unknown tool; no code executed"),
             }
         }

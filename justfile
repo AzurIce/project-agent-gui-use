@@ -25,6 +25,15 @@ build-agent:
 test-ptc-device serial:
     python3 scripts/device_smoke.py --serial {{quote(serial)}} --ptc-agent
 
+# 本地 JSONL Inspector，提供静态页面与只读 .logs 文件列表
+inspector port="4173":
+    python3 inspector/server.py --port {{quote(port)}}
+
+# Inspector 数据模型与只读日志服务测试（无 npm 依赖）
+test-inspector:
+    node --test --test-concurrency=4 inspector/tests/*.test.mjs
+    python3 -m unittest discover -s scripts -p test_inspector_server.py
+
 # 构建文档站点
 docs: protocol
     notist build

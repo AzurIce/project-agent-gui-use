@@ -1,23 +1,43 @@
 //! Console diagnostics go to stderr; stdout remains the result/worker JSON channel.
 use std::io::IsTerminal;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::Mutex;
 use std::time::Instant;
 
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tracing::Span;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{
+    EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
+/// Detailed payloads never go to the console, even with RUST_LOG=trace.
 pub const RECORD_TARGET: &str = "gui_use_agent::record";
 
-pub fn init() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("warn,gui_use_agent=info,gui_use_host=info")),
-        )
+pub fn init(log_file: Option<&Path>) -> Result<()> {
+    let console = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
         .with_target(false)
-        .init();
+        .with_filter(filter_fn(|metadata| metadata.target() != RECORD_TARGET))
+        .with_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("warn,gui_use_agent=info,gui_use_host=info")),
+        );
+    let file = log_file.map(|path| {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600)
+            .open(path).with_context(|| format!("Cannot create private log file {}; choose a new path in an existing directory", path.display()))?;
+        Ok::<_, anyhow::Error>(tracing_subscriber::fmt::layer().json().with_ansi(false)
+            .with_writer(Mutex::new(file))
+            .with_filter(EnvFilter::new("off,gui_use_agent=debug,gui_use_host=info")))
+    }).transpose()?;
+    tracing_subscriber::registry()
+        .with(console)
+        .with(file)
+        .try_init()
+        .context("Cannot initialize tracing")?;
+    Ok(())
 }
 
 /// Never dump credentials or image bytes, even when detailed RPC logging is enabled.
@@ -61,7 +81,8 @@ fn response_summary(method: &str, response: &Value) -> Value {
     match method {
         "ui.snapshot" => json!({"seq":result["seq"],"package_name":result["package_name"],
             "activity":result["activity"],"truncated":result["truncated"],
-            "node_count":result["nodes"].as_array().map(Vec::len)}),
+            "node_count":result["nodes"].as_array().map(Vec::len),
+            "window":result["window"],"windows":result["windows"],"next":result["next"],"truncation_reasons":result["truncation_reasons"]}),
         "app.list" => json!({"app_count":result["apps"].as_array().map(Vec::len)}),
         "notification.list" => {
             json!({"notification_count":result["notifications"].as_array().map(Vec::len)})

@@ -90,6 +90,8 @@ impl Executor {
         cancel: &mut watch::Receiver<bool>,
     ) -> Report {
         let started = Instant::now();
+        tracing::debug!(target: crate::logging::RECORD_TARGET, event = "ptc.code", code,
+            state = %crate::logging::redacted(&self.state), "PTC source and initial state");
         if code.len() > CODE_LIMIT {
             return Report::failure("Code exceeds 32 KiB");
         }
@@ -149,6 +151,9 @@ impl Executor {
             error = report.error.as_deref(),
             "PTC execution completed"
         );
+        tracing::debug!(target: crate::logging::RECORD_TARGET, event = "ptc.result",
+            report = %crate::logging::redacted(&serde_json::to_value(&report).expect("serializable report")),
+            state = %crate::logging::redacted(&self.state), "PTC report and committed state");
         report
     }
 
@@ -229,7 +234,8 @@ impl Executor {
         let mutating = match method {
             "app.list" | "ui.snapshot" | "ui.wait" | "ui.screenshot" | "notification.list"
             | "host.devices" | "host.events" => false,
-            "app.launch" | "ui.act" | "ui.gesture" | "notification.reply" => true,
+            "app.launch" | "ui.act" | "ui.gesture" | "ui.tap" | "ui.double_tap"
+            | "ui.long_press" | "ui.swipe" | "ui.scroll" | "notification.reply" => true,
             _ => anyhow::bail!("Method is not exposed to PTC"),
         };
         ensure!(

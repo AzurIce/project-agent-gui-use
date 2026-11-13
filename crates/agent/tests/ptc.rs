@@ -113,6 +113,13 @@ async fn host(directory: &std::path::Path) -> Host {
                     .unwrap(),
             )
             .unwrap();
+            if request["method"] == "host.devices" {
+                writer
+                    .write_all(b"{\"result\":[{\"id\":\"fixture-device\"}]}\n")
+                    .await
+                    .unwrap();
+                return;
+            }
             assert_eq!(request["device"], "fixture-device");
             if request["method"] == "host.events.wait" {
                 let after = request["params"]["after"].as_u64();
@@ -243,33 +250,9 @@ fn runtime_tool(id: &str, name: &str, arguments: Value) -> Value {
     json!({"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,"reasoning_content":"","tool_calls":[{"id":id,"type":"function","function":{"name":name,"arguments":arguments.to_string()}}]}}]})
 }
 
-/// Script the async submit -> completion event -> retained report protocol.
+/// Normal short PTC calls return their report in the same tool result.
 async fn scripted_agent(replies: Vec<Value>) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-    let mut expanded = Vec::new();
-    let mut n = 0;
-    for reply in replies {
-        let call = &reply["choices"][0]["message"]["tool_calls"][0];
-        let code = call["function"]["name"] == "android_code"
-            && call["function"]["arguments"]
-                .as_str()
-                .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
-                .is_some_and(|arguments| arguments["code"].is_string());
-        expanded.push(reply);
-        if code {
-            n += 1;
-            expanded.push(runtime_tool(
-                &format!("wait-{n}"),
-                "events_wait",
-                json!({"after":n-1,"timeout_ms":3000}),
-            ));
-            expanded.push(runtime_tool(
-                &format!("status-{n}"),
-                "task_status",
-                json!({"task_id":format!("task-{n}")}),
-            ));
-        }
-    }
-    scripted_model(expanded).await
+    scripted_model(replies).await
 }
 
 #[tokio::test]
@@ -292,12 +275,20 @@ async fn model_code_host_loop_filters_large_trees_and_verifies_actions() {
     .await
     .unwrap();
     assert_eq!(outcome.code_executions, 2);
+    assert_eq!(outcome.steps, 3); // Two code blocks + final answer, not seven control rounds.
     assert_eq!(outcome.rpc_calls, 5);
     assert_eq!(outcome.answer, "Verified Count: 1");
     assert_eq!(host.count.load(Ordering::Relaxed), 1);
     assert!(outcome.rpc_response_bytes > 100 * outcome.tool_result_bytes);
     let requests = server.await.unwrap();
-    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(requests[0]["tools"].as_array().unwrap().len(), 3);
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["function"]["name"] != "events_wait")
+    );
     assert!(requests[0].get("thinking").is_none());
     for request in &requests {
         assert!(!request.to_string().contains("PRIVATE_UNSELECTED_ROW"));
@@ -306,9 +297,7 @@ async fn model_code_host_loop_filters_large_trees_and_verifies_actions() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|m| {
-            m["role"] == "tool" && m["tool_call_id"].as_str().unwrap().starts_with("status-")
-        })
+        .filter(|m| m["role"] == "tool")
         .collect::<Vec<_>>();
     let result: Value = serde_json::from_str(tools[1]["content"].as_str().unwrap()).unwrap();
     assert_eq!(
@@ -512,7 +501,7 @@ async fn default_run_continues_without_step_rpc_or_context_budgets() {
     .await
     .unwrap();
     assert_eq!(outcome.turns, 1);
-    assert_eq!(outcome.steps, 40);
+    assert_eq!(outcome.steps, 14);
     assert_eq!(outcome.code_executions, 13);
     assert_eq!(outcome.rpc_calls, 172);
     assert_eq!(host.calls.load(Ordering::Relaxed), 172);
@@ -601,7 +590,7 @@ async fn tracing_reports_each_llm_usage_and_rpc_in_steps_of_one_turn() {
         .await
         .unwrap();
     assert_eq!(outcome.turns, 1);
-    assert_eq!(outcome.steps, 4);
+    assert_eq!(outcome.steps, 2);
     assert_eq!(outcome.usage["total_tokens"], 174);
     assert_eq!(outcome.usage["prompt_cache_hit_tokens"], 120);
     assert_eq!(
@@ -614,11 +603,11 @@ async fn tracing_reports_each_llm_usage_and_rpc_in_steps_of_one_turn() {
         .iter()
         .filter(|e| e["fields"]["event"] == "llm.completed")
         .collect::<Vec<_>>();
-    assert_eq!(llm.len(), 4); // Submit, wait, status, and the final answer.
+    assert_eq!(llm.len(), 2); // Tool execution and final answer; no model polling.
     assert_eq!(llm[0]["fields"]["input_tokens"], 100);
     assert_eq!(llm[0]["fields"]["cached_tokens"], 80);
     assert_eq!(llm[0]["fields"]["reasoning_tokens"], 6);
-    assert_eq!(llm[3]["fields"]["output_tokens"], 4);
+    assert_eq!(llm[1]["fields"]["output_tokens"], 4);
     for (index, event) in llm.iter().enumerate() {
         let spans = event["spans"].as_array().unwrap();
         assert!(
@@ -776,6 +765,68 @@ async fn task_failure_is_an_event_but_the_result_is_retained_and_replayable() {
 }
 
 #[tokio::test]
+async fn code_wait_timeout_does_not_cancel_and_status_waits_for_the_terminal_report() {
+    let directory = tempfile::tempdir().unwrap();
+    let _host = host(directory.path()).await;
+    let mut runtime = Runtime::new(executor(directory.path(), false))
+        .await
+        .unwrap();
+    let result = runtime.call_tool("android_code", &json!({"code":"await android.ui.wait({until:'text',value:'slow'}); state.done=42; return state.done;","wait_ms":1}).to_string()).await;
+    assert!(matches!(
+        result["status"].as_str().unwrap(),
+        "queued" | "running"
+    ));
+    assert!(result["report"].is_null());
+    let result = runtime
+        .call_tool("task_status", r#"{"task_id":"task-1"}"#)
+        .await;
+    assert_eq!(result["status"], "completed");
+    assert_eq!(result["report"]["result"], 42);
+    assert!(runtime.take_reports().is_empty()); // Returned reports are not delivered twice.
+    assert_eq!(runtime.status("task-1").unwrap(), result); // Still retained/replayable.
+}
+
+#[tokio::test]
+async fn background_reports_are_automatically_delivered_once_and_bad_wait_never_submits() {
+    let directory = tempfile::tempdir().unwrap();
+    let _host = host(directory.path()).await;
+    let mut runtime = Runtime::new(executor(directory.path(), false))
+        .await
+        .unwrap();
+    let bad = runtime
+        .call_tool("android_code", r#"{"code":"return 1;","wait_ms":30001}"#)
+        .await;
+    assert_eq!(bad["ok"], false);
+    assert_eq!(runtime.stats().code_executions, 0);
+    runtime.submit("return 42;".into()).unwrap();
+    runtime.wait_events(Some(0), 1000).await.unwrap();
+    let reports = runtime.take_reports();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["report"]["result"], 42);
+    assert!(runtime.take_reports().is_empty());
+    assert!(runtime.unobserved_tasks().is_empty());
+}
+
+#[tokio::test]
+async fn every_new_pointer_primitive_is_denied_outside_javascript_without_action_permission() {
+    let directory = tempfile::tempdir().unwrap();
+    let host = host(directory.path()).await;
+    let mut executor = executor(directory.path(), false);
+    for code in [
+        "await android.ui.tap({x:1,y:1});",
+        "await android.ui.double_tap({node:'n'});",
+        "await android.ui.long_press({node:'n'});",
+        "await android.ui.swipe({from:{x:1,y:1},to:{x:2,y:2}});",
+        "await android.ui.scroll({node:'n',direction:'down'});",
+    ] {
+        let report = executor.execute(code).await;
+        assert!(!report.ok);
+        assert!(report.error.unwrap().contains("Actions are disabled"));
+    }
+    assert_eq!(host.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
 async fn dropping_runtime_stops_followup_device_actions() {
     let directory = tempfile::tempdir().unwrap();
     let host = host(directory.path()).await;
@@ -795,13 +846,17 @@ async fn model_can_inspect_and_cancel_a_task_without_waiting_for_its_rpc() {
     let directory = tempfile::tempdir().unwrap();
     let _host = host(directory.path()).await;
     let (base, server) = scripted_model(vec![
-        tool(
+        runtime_tool(
             "submit",
-            "await android.ui.wait({until:'text',value:'blocked'});",
+            "android_code",
+            json!({"code":"await android.ui.wait({until:'text',value:'blocked'});","wait_ms":0}),
         ),
-        runtime_tool("inspect", "task_status", json!({"task_id":"task-1"})),
+        runtime_tool(
+            "inspect",
+            "task_status",
+            json!({"task_id":"task-1","wait_ms":0}),
+        ),
         runtime_tool("cancel", "task_cancel", json!({"task_id":"task-1"})),
-        runtime_tool("wait", "events_wait", json!({"after":0,"timeout_ms":1000})),
         runtime_tool("result", "task_status", json!({"task_id":"task-1"})),
         done("Cancelled, not completed"),
     ])
@@ -842,10 +897,8 @@ async fn final_answer_is_deferred_until_the_task_report_has_been_read() {
     let directory = tempfile::tempdir().unwrap();
     let _host = host(directory.path()).await;
     let (base, server) = scripted_model(vec![
-        tool("submit", "return 42;"),
+        runtime_tool("submit", "android_code", json!({"code":"await android.ui.wait({until:'text',value:'slow'}); return 42;","wait_ms":0})),
         done("Premature success"),
-        runtime_tool("wait", "events_wait", json!({"after":0,"timeout_ms":1000})),
-        runtime_tool("result", "task_status", json!({"task_id":"task-1"})),
         done("Verified 42"),
     ])
     .await;
@@ -861,7 +914,7 @@ async fn final_answer_is_deferred_until_the_task_report_has_been_read() {
     assert!(
         server.await.unwrap()[2]["messages"]
             .to_string()
-            .contains("runtime.pending")
+            .contains("runtime.task_reports")
     );
 }
 
@@ -896,18 +949,12 @@ async fn automatic_phone_events_are_bounded_observations_and_do_not_consume_resu
 }
 
 #[tokio::test]
-async fn events_received_during_model_planning_reject_stale_code_and_enter_context() {
+async fn events_received_during_model_planning_do_not_reject_code_and_enter_context() {
     let directory = tempfile::tempdir().unwrap();
     let host = Arc::new(host(directory.path()).await);
     let event_host = host.clone();
     let (base, server) = scripted_model_hook(
-        vec![
-            tool("stale", "return 'stale';"),
-            tool("fresh", "return 42;"),
-            runtime_tool("wait", "events_wait", json!({"after":1,"timeout_ms":1000})),
-            runtime_tool("result", "task_status", json!({"task_id":"task-1"})),
-            done("Verified 42"),
-        ],
+        vec![tool("fresh", "return 42;"), done("Verified 42")],
         200,
         move |index| {
             let host = event_host.clone();
@@ -938,19 +985,13 @@ async fn events_received_during_model_planning_reject_stale_code_and_enter_conte
     let result: Value = serde_json::from_str(
         messages
             .iter()
-            .find(|message| message["tool_call_id"] == "stale")
+            .find(|message| message["tool_call_id"] == "fresh")
             .unwrap()["content"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(result["ok"], false);
-    assert!(
-        result["error"]
-            .as_str()
-            .unwrap()
-            .contains("no code executed")
-    );
+    assert_eq!(result["report"]["result"], 42);
     assert!(
         messages
             .iter()
@@ -1036,4 +1077,257 @@ async fn tracing_records_denied_and_interrupted_rpc_calls() {
             .iter()
             .any(|e| e["fields"]["event"] == "rpc.cancelled")
     );
+}
+
+fn read_events(path: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn private_file_log_records_model_scripts_tools_rpc_and_timing_independently_of_console() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let host = host(directory.path()).await;
+    let log_file = directory.path().join("session.jsonl");
+    let code = "// SCRIPT_ONLY_MARKER\nfor(let i=0;i<2;i++) await android.app.list({});\nconst s=await android.ui.snapshot({filter:'all'});\nconst image=await android.ui.screenshot({max_width:320});\nstate.count=s.nodes.length; print('selected',state.count); return {nodes:state.count,image};";
+    let mut first = tool("inspect", code);
+    first["choices"][0]["message"]["reasoning_content"] = json!("PRIVATE_MODEL_REASONING");
+    let (base, server) = scripted_agent(vec![
+        first,
+        tool("fail", "throw new Error('SCRIPT_FAILURE');"),
+        done("Finished"),
+    ])
+    .await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_gui-use-agent"))
+        .args([
+            "--state-dir",
+            directory.path().to_str().unwrap(),
+            "--log-file",
+            log_file.to_str().unwrap(),
+            "run",
+            "--base-url",
+            &base,
+            "--model",
+            "fixture",
+            "--thinking",
+            "enabled",
+            "Inspect fixture",
+        ])
+        .env_remove("GUI_USE_API_KEY_FILE")
+        .env_remove("GUI_USE_SERIAL")
+        .env("GUI_USE_API_KEY", "MODEL_KEY_MUST_NOT_APPEAR")
+        .env("RUST_LOG", "off")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let outcome: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["steps"], 3);
+    assert_eq!(host.calls.load(Ordering::Relaxed), 4);
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        std::fs::metadata(&log_file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let events = read_events(&log_file);
+    let select = |name: &str| {
+        events
+            .iter()
+            .filter(|e| e["fields"]["event"] == name)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(select("llm.request").len(), 3);
+    assert_eq!(select("llm.response").len(), 3);
+    assert_eq!(select("llm.completed").len(), 3);
+    let body: Value =
+        serde_json::from_str(select("llm.request")[0]["fields"]["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["messages"][1]["content"], "Inspect fixture");
+    assert_eq!(body["thinking"]["type"], "enabled");
+    let sources = select("ptc.code");
+    assert_eq!(sources.len(), 2);
+    assert_eq!(sources[0]["fields"]["code"], code);
+    assert!(
+        sources[0]["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|span| span["name"] == "step" && span["step"] == 1)
+    );
+    assert_eq!(select("tool.request").len(), 2);
+    assert_eq!(select("tool.response").len(), 2);
+    let results = select("ptc.result");
+    assert_eq!(results.len(), 2);
+    let report: Value =
+        serde_json::from_str(results[1]["fields"]["report"].as_str().unwrap()).unwrap();
+    assert_eq!(report["ok"], false);
+    assert!(report["error"].as_str().unwrap().contains("SCRIPT_FAILURE"));
+    assert_eq!(select("rpc.request").len(), 4);
+    assert_eq!(select("rpc.payload").len(), 4);
+    for event in select("llm.completed")
+        .into_iter()
+        .chain(select("step.completed"))
+        .chain(select("tool.response"))
+        .chain(select("session.completed"))
+    {
+        assert!(event["fields"]["elapsed_ms"].is_u64(), "{event}");
+    }
+    assert_eq!(select("session.completed").len(), 1);
+    assert_eq!(select("turn.result").len(), 1);
+    let text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(text.contains("PRIVATE_MODEL_REASONING"));
+    assert!(text.contains("PRIVATE_UNSELECTED_ROW"));
+    assert!(!text.contains("MODEL_KEY_MUST_NOT_APPEAR"));
+    assert!(!text.contains("iVBORw0KGgpQTkc="));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn console_debug_never_prints_record_only_script_or_model_payloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let _host = host(directory.path()).await;
+    let (base, server) = scripted_agent(vec![
+        tool("one", "/* PRIVATE_SCRIPT_MARKER */ return 42;"),
+        done("ok"),
+    ])
+    .await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_gui-use-agent"))
+        .args([
+            "--state-dir",
+            directory.path().to_str().unwrap(),
+            "run",
+            "--base-url",
+            &base,
+            "--model",
+            "fixture",
+            "PRIVATE_TASK_MARKER",
+        ])
+        .env_remove("GUI_USE_API_KEY_FILE")
+        .env_remove("GUI_USE_SERIAL")
+        .env("GUI_USE_API_KEY", "MODEL_KEY_MUST_NOT_APPEAR")
+        .env("RUST_LOG", "gui_use_agent=trace")
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice::<Value>(&output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("llm.completed"));
+    assert!(!stderr.contains("PRIVATE_SCRIPT_MARKER"));
+    assert!(!stderr.contains("PRIVATE_TASK_MARKER"));
+    assert!(!stderr.contains("MODEL_KEY_MUST_NOT_APPEAR"));
+    server.await.unwrap();
+}
+
+#[test]
+fn file_log_never_overwrites_existing_files_or_follows_symlinks() {
+    let directory = tempfile::tempdir().unwrap();
+    let existing = directory.path().join("existing.jsonl");
+    std::fs::write(&existing, "KEEP").unwrap();
+    let link = directory.path().join("link.jsonl");
+    std::os::unix::fs::symlink(&existing, &link).unwrap();
+    for path in [
+        &existing,
+        &link,
+        &directory.path().join("missing/session.jsonl"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_gui-use-agent"))
+            .arg("--log-file")
+            .arg(path)
+            .arg("api")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot create private log file"));
+    }
+    assert_eq!(std::fs::read_to_string(existing).unwrap(), "KEEP");
+}
+
+#[tokio::test]
+async fn tracing_records_cancelled_llm_request_duration() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let model = Model::new(
+        &format!("http://{}/v1", listener.local_addr().unwrap()),
+        "fixture".into(),
+        None,
+    )
+    .unwrap();
+    let logs = LogBuffer::default();
+    async {
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), model.complete(&[]))
+                .await
+                .is_err()
+        );
+    }
+    .with_subscriber(logs.subscriber())
+    .await;
+    let events = logs.events();
+    let cancelled = events
+        .iter()
+        .find(|e| e["fields"]["event"] == "llm.cancelled")
+        .unwrap();
+    assert!(cancelled["fields"]["elapsed_ms"].as_u64().unwrap() >= 40);
+}
+
+#[tokio::test]
+async fn file_log_records_http_failures_and_session_duration() {
+    let directory = tempfile::tempdir().unwrap();
+    let _host = host(directory.path()).await;
+    let log_file = directory.path().join("failure.jsonl");
+    let (base, server) = scripted_model_status(
+        vec![json!({"error":{"message":"FIXTURE_RATE_LIMIT", "token":"SECRET_ECHO"}})],
+        429,
+    )
+    .await;
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_gui-use-agent"))
+        .args([
+            "--state-dir",
+            directory.path().to_str().unwrap(),
+            "--log-file",
+            log_file.to_str().unwrap(),
+            "run",
+            "--base-url",
+            &base,
+            "--model",
+            "fixture",
+            "test failure",
+        ])
+        .env_remove("GUI_USE_API_KEY_FILE")
+        .env_remove("GUI_USE_SERIAL")
+        .env("GUI_USE_API_KEY", "MODEL_KEY_MUST_NOT_APPEAR")
+        .env("RUST_LOG", "off")
+        .output()
+        .await
+        .unwrap();
+    assert!(!output.status.success());
+    let events = read_events(&log_file);
+    let response = events
+        .iter()
+        .find(|e| e["fields"]["event"] == "llm.response")
+        .unwrap();
+    assert_eq!(response["fields"]["status"], 429);
+    assert!(events.iter().any(|e| e["fields"]["event"] == "llm.failed"));
+    let failed = events
+        .iter()
+        .find(|e| e["fields"]["event"] == "session.failed")
+        .unwrap();
+    assert!(failed["fields"]["elapsed_ms"].is_u64());
+    let text = std::fs::read_to_string(log_file).unwrap();
+    assert!(text.contains("FIXTURE_RATE_LIMIT"));
+    assert!(!text.contains("SECRET_ECHO"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("FIXTURE_RATE_LIMIT"));
+    server.await.unwrap();
 }

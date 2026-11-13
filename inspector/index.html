@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="color-scheme" content="dark light">
+  <title>GUI Use · Inspector</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="./" aria-label="GUI Use Inspector 首页"><span class="brand-mark" aria-hidden="true">[g]</span><strong>GUI Use</strong><span class="brand-divider">/</span><span>Inspector</span></a>
+    <div class="top-actions"><span class="local-label"><span class="status-dot"></span>仅在本机解析</span><button id="theme" class="button quiet" aria-label="切换浅色主题">浅色</button><button id="open" class="button primary">打开 JSONL<span class="shortcut">⌘ / Ctrl O</span></button></div>
+    <input id="files" type="file" accept=".jsonl,.ndjson,.log,application/x-ndjson,application/json,text/plain" multiple hidden>
+  </header>
+  <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+  <div id="loading" class="loading" role="status" aria-live="polite" hidden><span id="loading-label">正在解析…</span><button id="cancel" class="button quiet">取消</button></div>
+  <main id="app"></main>
+  <div id="drop-overlay" class="drop-overlay" hidden><div><strong>放下日志文件</strong><span>可同时打开多个 JSONL · 不上传、不保存到浏览器</span></div></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

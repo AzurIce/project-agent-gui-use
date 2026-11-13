@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
 
+use crate::logging::{RECORD_TARGET, redacted};
+
 pub struct Model {
     client: Client,
     endpoint: Url,
@@ -57,9 +59,16 @@ impl Model {
         self
     }
 
+    #[tracing::instrument(name = "llm", skip_all, fields(model = %self.name))]
     pub async fn complete(&self, messages: &[Value]) -> Result<Value> {
         let started = Instant::now();
+        let mut pending = PendingRequest {
+            started,
+            span: tracing::Span::current(),
+            finished: false,
+        };
         let response = self.request(messages).await;
+        pending.finished = true;
         let elapsed_ms = started.elapsed().as_millis() as u64;
         match &response {
             Ok(response) => {
@@ -92,6 +101,8 @@ impl Model {
         if let Some(enabled) = self.thinking {
             body["thinking"] = json!({"type":if enabled { "enabled" } else { "disabled" }});
         }
+        tracing::debug!(target: RECORD_TARGET, event = "llm.request", endpoint = %self.endpoint,
+            body = %redacted(&body), "Model request body (no authentication headers)");
         let mut request = self.client.post(self.endpoint.clone()).json(&body);
         if let Some(key) = &self.key {
             request = request.bearer_auth(key);
@@ -100,11 +111,7 @@ impl Model {
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Model request failed (transport details redacted)"))?;
-        ensure!(
-            response.status().is_success(),
-            "Model API returned HTTP {} (body redacted)",
-            response.status().as_u16()
-        );
+        let status = response.status();
         let mut bytes = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -117,11 +124,41 @@ impl Model {
             );
             bytes.extend_from_slice(&chunk);
         }
-        let value: Value = serde_json::from_slice(&bytes).context("Model returned invalid JSON")?;
+        let parsed = serde_json::from_slice::<Value>(&bytes);
+        if tracing::enabled!(target: RECORD_TARGET, tracing::Level::DEBUG) {
+            let body = match &parsed {
+                Ok(value) => redacted(value),
+                Err(_) => json!({"unparsed_text":String::from_utf8_lossy(&bytes)}),
+            };
+            tracing::debug!(target: RECORD_TARGET, event = "llm.response", status = status.as_u16(),
+                body = %body, "Model response body");
+        }
+        ensure!(
+            status.is_success(),
+            "Model API returned HTTP {} (body redacted)",
+            status.as_u16()
+        );
+        let value = parsed.context("Model returned invalid JSON")?;
         ensure!(
             value["choices"][0]["message"].is_object(),
             "Model response has no assistant message"
         );
         Ok(value)
+    }
+}
+
+struct PendingRequest {
+    started: Instant,
+    span: tracing::Span,
+    finished: bool,
+}
+
+impl Drop for PendingRequest {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(parent: &self.span, event = "llm.cancelled",
+                elapsed_ms = self.started.elapsed().as_millis() as u64,
+                "LLM request interrupted; usage unavailable");
+        }
     }
 }

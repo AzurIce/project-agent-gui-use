@@ -1,0 +1,6 @@
+{
+  "name": "gui-use-inspector",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test --test-concurrency=4 tests/*.test.mjs" }
+}
