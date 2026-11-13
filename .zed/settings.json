@@ -1,0 +1,23 @@
+{
+  "languages": {
+    "Kotlin": {
+      "language_servers": ["kotlin-lsp"]
+    }
+  },
+  "lsp": {
+    "kotlin-lsp": {
+      "binary": {
+        "path": "nix",
+        "arguments": ["run", "--no-write-lock-file", ".#kotlin-lsp", "--", "--stdio"]
+      },
+      "initialization_options": {
+        "projects": [
+          {
+            "type": "gradle",
+            "path": "file:///$PROJECT_DIR$/android/build.gradle.kts"
+          }
+        ]
+      }
+    }
+  }
+}

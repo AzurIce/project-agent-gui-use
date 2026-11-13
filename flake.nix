@@ -65,12 +65,18 @@
 
           notistPkg = notist.packages.${system}.default;
 
+          kotlinLsp = pkgs.callPackage ./packages/kotlin-lsp.nix {
+            androidSdk = android.androidsdk;
+          };
         in
         {
+          packages.kotlin-lsp = kotlinLsp;
+
           devShells.default = pkgs.mkShell {
             packages = [
               pkgs.jdk21
               pkgs.gradle
+              kotlinLsp
               android.androidsdk
               rust
               pkgs.just
