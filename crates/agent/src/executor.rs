@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::watch;
 use tracing::Instrument;
 
 use crate::{
@@ -27,7 +28,7 @@ pub struct Config {
     pub timeout_ms: u64,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Stats {
     pub rpc_calls: usize,
     pub rpc_response_bytes: usize,
@@ -35,9 +36,10 @@ pub struct Stats {
     pub elapsed_ms: u128,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Report {
     pub ok: bool,
+    pub cancelled: bool,
     pub result: Value,
     pub output: Vec<String>,
     pub truncated: bool,
@@ -50,6 +52,7 @@ impl Report {
     fn failure(error: impl Into<String>) -> Self {
         Self {
             ok: false,
+            cancelled: false,
             result: Value::Null,
             output: vec![],
             truncated: false,
@@ -75,8 +78,17 @@ impl Executor {
         }
     }
 
-    #[tracing::instrument(name = "ptc", skip_all)]
     pub async fn execute(&mut self, code: &str) -> Report {
+        let (_sender, mut cancel) = watch::channel(false);
+        self.execute_cancellable(code, &mut cancel).await
+    }
+
+    #[tracing::instrument(name = "ptc", skip_all)]
+    pub async fn execute_cancellable(
+        &mut self,
+        code: &str,
+        cancel: &mut watch::Receiver<bool>,
+    ) -> Report {
         let started = Instant::now();
         if code.len() > CODE_LIMIT {
             return Report::failure("Code exceeds 32 KiB");
@@ -84,13 +96,17 @@ impl Executor {
         let mut stats = Stats::default();
         let mut artifacts = Vec::new();
         let deadline = Duration::from_millis(self.config.timeout_ms);
-        let execution =
-            tokio::time::timeout(deadline, self.run_worker(code, &mut stats, &mut artifacts)).await;
+        let execution = tokio::select! {
+            biased;
+            _ = cancel.wait_for(|cancel| *cancel) => None,
+            result = tokio::time::timeout(deadline, self.run_worker(code, &mut stats, &mut artifacts)) => Some(result),
+        };
         let mut report = match execution {
-            Ok(Ok(output)) => {
+            Some(Ok(Ok(output))) => {
                 self.state = output.state;
                 Report {
                     ok: output.error.is_none(),
+                    cancelled: false,
                     result: output.result,
                     output: output.output,
                     truncated: output.truncated,
@@ -99,10 +115,19 @@ impl Executor {
                     stats: Stats::default(),
                 }
             }
-            Ok(Err(_)) => Report::failure("PTC worker failed or exceeded a frame/resource limit"),
-            Err(_) => Report::failure(
+            Some(Ok(Err(_))) => {
+                Report::failure("PTC worker failed or exceeded a frame/resource limit")
+            }
+            Some(Err(_)) => Report::failure(
                 "PTC deadline exceeded; worker terminated. Earlier actions are NOT rolled back; inspect before retrying.",
             ),
+            None => {
+                let mut report = Report::failure(
+                    "PTC cancelled; worker terminated. Delivered device actions may still finish and are NOT rolled back; inspect before retrying.",
+                );
+                report.cancelled = true;
+                report
+            }
         };
         stats.elapsed_ms = started.elapsed().as_millis();
         report.artifacts = artifacts;

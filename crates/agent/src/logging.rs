@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use tracing::Span;
 use tracing_subscriber::EnvFilter;
 
+pub const RECORD_TARGET: &str = "gui_use_agent::record";
+
 pub fn init() {
     tracing_subscriber::fmt()
         .with_env_filter(

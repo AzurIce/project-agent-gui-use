@@ -3,7 +3,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::Instrument;
 
-use crate::{api, executor::Executor, model::Model, worker::CODE_LIMIT};
+use crate::{
+    api,
+    executor::Executor,
+    model::Model,
+    runtime::{EventBatch, Runtime},
+    worker::CODE_LIMIT,
+};
 
 #[derive(Default)]
 pub struct Limits {
@@ -24,12 +30,7 @@ pub struct Outcome {
 }
 
 #[tracing::instrument(name = "agent_turn", skip_all, fields(turn = 1))]
-pub async fn run(
-    model: &Model,
-    executor: &mut Executor,
-    task: &str,
-    limits: Limits,
-) -> Result<Outcome> {
+pub async fn run(model: &Model, executor: Executor, task: &str, limits: Limits) -> Result<Outcome> {
     ensure!(
         !task.trim().is_empty() && task.len() <= 16 * 1024,
         "Task must contain 1..16384 bytes"
@@ -38,6 +39,7 @@ pub async fn run(
         json!({"role":"system","content":api::system_prompt(executor.config.allow_actions, executor.config.allow_notification_reply)}),
         json!({"role":"user","content":task}),
     ];
+    let mut runtime = Runtime::new(executor).await?;
     let mut outcome = Outcome {
         answer: String::new(),
         turns: 1,
@@ -55,7 +57,10 @@ pub async fn run(
                 "Explicit --max-steps limit reached ({max}); task is not reported as complete"
             );
         }
+        append_events(&mut messages, runtime.drain_events(), &mut outcome);
+        update_stats(&runtime, &mut outcome);
         let step = outcome.steps + 1;
+        let step_started = std::time::Instant::now();
         let step_span = tracing::info_span!("step", step);
         let response = model
             .complete(&messages)
@@ -63,6 +68,8 @@ pub async fn run(
             .await?;
         outcome.steps = step;
         add_usage(&mut outcome.usage, &response["usage"]);
+        let late_events = runtime.pending_events();
+        let has_late_events = !late_events.events.is_empty() || late_events.reconcile_required;
         let message = &response["choices"][0]["message"];
         ensure!(message["role"] == "assistant", "Expected assistant role");
         let calls = message["tool_calls"]
@@ -78,8 +85,20 @@ pub async fn run(
                 !answer.is_empty() && answer.len() <= 16 * 1024,
                 "Missing or oversized final answer"
             );
+            let active = runtime.active();
+            let unobserved = runtime.unobserved_tasks();
+            if active.is_some() || !unobserved.is_empty() || has_late_events {
+                messages.push(message.clone());
+                append_events(&mut messages, runtime.drain_events(), &mut outcome);
+                messages.push(json!({"role":"user","content":json!({"type":"runtime.pending","active_task":active,"unobserved_tasks":unobserved,"notice":"The turn is not finished. Handle new observations, wait for active tasks, and read terminal reports with task_status before answering."}).to_string()}));
+                tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 0,
+                    elapsed_ms = step_started.elapsed().as_millis() as u64, "Final answer deferred for pending work or observations");
+                continue;
+            }
+            update_stats(&runtime, &mut outcome);
             outcome.answer = answer.into();
-            tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 0, "Step completed; turn finished");
+            tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 0,
+                elapsed_ms = step_started.elapsed().as_millis() as u64, "Step completed; turn finished");
             return Ok(outcome);
         };
         ensure!(
@@ -89,11 +108,16 @@ pub async fn run(
         // Validate the entire batch BEFORE executing anything. Parallel UI actions are unsafe.
         ensure!(
             calls.len() == 1,
-            "Only one android_code call per step is supported; nothing was executed"
+            "Only one runtime tool call per step is supported; nothing was executed"
         );
         let call = &calls[0];
+        let name = call["function"]["name"].as_str().unwrap_or("");
         ensure!(
-            call["type"] == "function" && call["function"]["name"] == "android_code",
+            call["type"] == "function"
+                && matches!(
+                    name,
+                    "android_code" | "task_status" | "task_cancel" | "events_wait"
+                ),
             "Unknown tool; nothing was executed"
         );
         let id = call["id"]
@@ -107,12 +131,6 @@ pub async fn run(
             arguments.len() <= CODE_LIMIT * 2,
             "Tool arguments exceed limit"
         );
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Arguments {
-            code: String,
-        }
-        let arguments: Result<Arguments, _> = serde_json::from_str(arguments);
         let mut history =
             json!({"role":"assistant","content":message["content"],"tool_calls":calls});
         // DeepSeek thinking-mode tool calls require the exact reasoning payload
@@ -121,21 +139,36 @@ pub async fn run(
             history["reasoning_content"] = reasoning.clone();
         }
         messages.push(history);
-        let result = match arguments {
-            Ok(arguments) => {
-                let result = executor.execute(&arguments.code).instrument(step_span.clone()).await;
-                outcome.code_executions += 1;
-                outcome.rpc_calls += result.stats.rpc_calls;
-                outcome.rpc_response_bytes += result.stats.rpc_response_bytes;
-                serde_json::to_string(&result)?
-            }
-            Err(_) => json!({"ok":false,"error":"Expected exactly {\"code\":\"JavaScript body\"}; no code executed"}).to_string(),
-        };
+        let result = runtime
+            .call_tool(name, arguments)
+            .instrument(step_span.clone())
+            .await;
+        let result = serde_json::to_string(&result)?;
         outcome.tool_result_bytes += result.len();
+        update_stats(&runtime, &mut outcome);
         tracing::info!(parent: &step_span, event = "step.completed", tool_calls = 1,
+            elapsed_ms = step_started.elapsed().as_millis() as u64,
             rpc_calls_total = outcome.rpc_calls, raw_bytes_total = outcome.rpc_response_bytes,
             result_bytes_total = outcome.tool_result_bytes, "Step completed");
         messages.push(json!({"role":"tool","tool_call_id":id,"content":result}));
+        // Keep each assistant tool call adjacent to its matching result; unsolicited
+        // observations are inserted only after the complete tool-call exchange.
+        append_events(&mut messages, runtime.drain_events(), &mut outcome);
+    }
+}
+
+fn update_stats(runtime: &Runtime, outcome: &mut Outcome) {
+    let stats = runtime.stats();
+    outcome.code_executions = stats.code_executions;
+    outcome.rpc_calls = stats.rpc_calls;
+    outcome.rpc_response_bytes = stats.rpc_response_bytes;
+}
+
+fn append_events(messages: &mut Vec<Value>, batch: EventBatch, outcome: &mut Outcome) {
+    if !batch.events.is_empty() || batch.reconcile_required {
+        let content = json!({"type":"runtime.events","cursor":batch.cursor,"events":batch.events,"reconcile_required":batch.reconcile_required}).to_string();
+        outcome.tool_result_bytes += content.len();
+        messages.push(json!({"role":"user","content":content}));
     }
 }
 

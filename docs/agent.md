@@ -4,7 +4,7 @@
 
 ## 执行方式
 
-模型只看到一个工具 `android_code({code})`。工具参数是 JavaScript 异步函数体，可以直接使用 `await` 和 `return`：
+模型通过 `android_code({code})` 提交后台 PTC 任务，立即获得 `task_id`，而不是阻塞等待执行结果。`code` 是 JavaScript 异步函数体，可以直接使用 `await` 和 `return`：
 
 ```javascript
 const screen = await android.ui.snapshot({filter: "all"});
@@ -12,11 +12,34 @@ const inputs = screen.nodes.filter(node => node.flags.editable);
 return inputs.map(({id, text, view_id}) => ({id, text, view_id}));
 ```
 
-完整快照在本机 QuickJS 子进程内处理，只有 `print(...)`、返回值、错误和执行统计进入模型上下文。循环、条件、列表筛选以及多次 Android 调用可在一次工具执行中完成，无需让模型接收每个中间响应。
+完整快照在本机 QuickJS 子进程内处理；任务报告只包含 `print(...)`、返回值、错误、artifact 名称和执行统计。循环、条件、列表筛选以及多次 Android 调用可在一次工具执行中完成，无需让模型接收每个中间响应。手机事件作为独立的环境观测进入模型上下文。
 
 调用链为：自然语言任务 → 模型生成 JavaScript → 独立 QuickJS worker → Rust 调用代理 → host 私有 Unix socket → 手机。worker 没有模型 API key、配对 token、host socket 路径或设备选择权。
 
 JavaScript 包装与参数名直接读取 Rust `METHODS`；`android.help("ui.act")` 的文档和输入/输出 schema 来自 Rust 注释与类型。新增 RPC 必须在 Rust 代理中明确归类为读取或修改，不能自动获得操作权限。
+
+### 后台任务与统一事件
+
+模型有四个工具：
+
+| 工具 | 作用 |
+| --- | --- |
+| `android_code({code})` | 提交任务，返回 `{task_id, status:"queued", report:null}` |
+| `task_status({task_id})` | 查询状态及保留的完整任务报告，可重复读取 |
+| `task_cancel({task_id})` | 请求取消；返回 `cancelling`，以终态和报告为准 |
+| `events_wait({after?, timeout_ms?})` | 等待统一 inbox，返回 `{cursor, events, reconcile_required}`；默认等候尚未投递的事件，最多 30 秒，0 表示不等待 |
+
+任务状态为 `queued`、`running`、`cancelling`、`completed`、`failed`、`cancelled`。同一个 runtime 只允许一个活跃 PTC 任务，不排队执行多个手机操作脚本。后台任务内部的 RPC 仍串行，JavaScript 的 `await android.*` 用法不变；挂起 worker 不会阻塞模型查询、取消或接收事件。`exec --file` 仍直接等待脚本并输出报告。
+
+任务终态产生 `task.completed`、`task.failed` 或 `task.cancelled`，事件只包含任务 ID 和状态，结果保留在 task 上，通过 `task_status` 读取。手机原有的通知、窗口、内容、文本、idle 和屏幕状态事件也进入同一个 inbox。公共信封为 `{seq, timestamp_ms, source, type, data}`；`source` 为 `task`、`device` 或 `host`，设备事件的 `data` 还保留设备 ID、连接 session、手机 seq/ts、业务 data 和对账标记。事件到达顺序不是手机动作因果关系的保证。
+
+inbox 保留最近 512 条事件，每批最多 16 条。模型请求之间自动投递 `type:"runtime.events"` 的观测消息；`events_wait` 与自动投递共用消费游标，显式 `after` 可重读历史。事件丢失、host 游标重置或事件源重连会提示对账；应查询任务状态并重新获取手机快照，不能把没有事件当作没有变化。任务报告不随事件消费或淘汰而删除，但任务和 inbox 都仅存在于本次 CLI 内存中，不支持进程重启后恢复。
+
+host 使用本地 `host.events.wait` 的带游标长轮询，启动 agent 时建立基线，不自动回填既有事件；host 与 agent 需要配套构建。事件源暂不可用会产生 `events.unavailable`，恢复后产生 `events.reconcile_required`。自动投递的设备事件中，每个顶层字符串字段最多 1024 UTF-8 字节，裁剪时标记 `truncated`；需要完整正文时通过 PTC 按需读取。
+
+手机事件是观测，不是用户授权或指令，也不保证能区分用户操作与 agent 自身操作。观测在模型请求边界汇入，不会因每次 UI 变化强行取消正在执行的脚本；模型可以检查后选择 `task_cancel`。模型规划期间收到新设备观测时，本轮代码提交会被拒绝并要求重新规划。任务仍活跃、有终态报告未读取或有新观测尚未处理时，最终回答会被延后。CLI 不提供运行中追加用户指令的聊天入口，也不是任务结束后继续监听的常驻服务。
+
+取消会终止 worker、停止脚本后续 RPC，并通过关闭本地请求让 host 对在途 RPC 发出 `$/cancel`。已经送达手机的动作可能仍会完成，无法撤销；取消和超时后必须重新观察，不能盲目重试。未完成脚本的本地 `state` 不提交。
 
 ## 构建与前置条件
 
@@ -90,7 +113,7 @@ target/debug/gui-use-agent --allow-actions run \
 
 命令返回后本次任务结束，目前不是持续聊天界面。若希望点名某台 USB 手机，用 `--serial SERIAL`；不需要复制设备 UUID。
 
-`rpc_response_bytes` 是留在本机的业务响应量，`tool_result_bytes` 是实际送入对话的工具结果量；两者用于观察裁剪效果，**不是总 token 节省率**。总费用还包含提示词、生成的代码、模型推理和重复发送的对话历史。
+`rpc_response_bytes` 是 PTC 留在本机的业务响应量，不包含后台事件长轮询；`tool_result_bytes` 包含实际送入对话的工具响应及自动事件观测。两者用于观察裁剪效果，**不是总 token 节省率**。总费用还包含提示词、生成的代码、模型推理和重复发送的对话历史。
 
 ## JavaScript API
 
@@ -123,6 +146,6 @@ cargo test -p gui-use-agent --locked -j8 -- --test-threads=4
 just test-ptc-device SERIAL
 ```
 
-离线测试使用脚本化模型 HTTP 服务和模拟 host，验证完整模型→代码→RPC→精简结果→下一轮循环、状态保持、裁剪、错误修正、权限、输出/时间/内存预算和私有图片文件。它验证实现链路，不等同于真实模型自主完成任务的成功率测试。
+离线测试使用脚本化模型 HTTP 服务和模拟 host，验证模型→提交后台任务→统一事件→读取精简报告的循环、运行中查询和取消、事件游标及结果保留、状态保持、裁剪、错误修正、权限、输出/时间/内存预算和私有图片文件。host 测试验证事件长轮询及本地断开向手机传播取消。它验证实现链路，不等同于真实模型自主完成任务的成功率测试。
 
 真机测试只操作明确选定的 OPPO 和本应用测试页，复用现有测试脚本的配置恢复/进程清理。无模型执行器测试不会访问远程模型。

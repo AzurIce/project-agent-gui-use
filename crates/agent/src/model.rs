@@ -87,9 +87,7 @@ impl Model {
 
     async fn request(&self, messages: &[Value]) -> Result<Value> {
         let mut body = json!({"model":self.name,"messages":messages,"stream":false,
-            "tools":[{"type":"function","function":{"name":"android_code",
-                "description":"Execute JavaScript to compose Android calls and return only selected evidence. No shell, files or arbitrary network. Only print and return reach model context.",
-                "parameters":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}}}],
+            "tools":crate::api::tools(),
             "tool_choice":"auto","parallel_tool_calls":false});
         if let Some(enabled) = self.thinking {
             body["thinking"] = json!({"type":if enabled { "enabled" } else { "disabled" }});

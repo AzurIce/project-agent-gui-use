@@ -1,4 +1,4 @@
-//! A single-code-tool Android agent. Raw device responses stay outside model context.
+//! An event-driven Android PTC agent. Raw device responses stay outside model context.
 
 pub mod agent;
 pub mod api;
@@ -6,6 +6,7 @@ pub mod bootstrap;
 pub mod executor;
 pub mod logging;
 pub mod model;
+pub mod runtime;
 pub mod worker;
 
 /// UTF-8-safe prefix, measured in bytes rather than characters or estimated tokens.

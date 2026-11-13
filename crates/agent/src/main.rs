@@ -13,7 +13,7 @@ use gui_use_agent::{
 #[derive(Parser)]
 #[command(
     version,
-    about = "Android agent with one bounded JavaScript programmatic-tool-calling tool"
+    about = "Event-driven Android agent with background JavaScript PTC tasks"
 )]
 struct Args {
     #[arg(long, global = true)]
@@ -197,7 +197,7 @@ async fn run(args: Args) -> Result<()> {
             } => {
                 let outcome = agent::run(
                     model.as_ref().expect("configured model"),
-                    &mut executor,
+                    executor,
                     &task,
                     Limits { steps: max_steps },
                 )
