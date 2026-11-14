@@ -205,7 +205,50 @@ return nodes.filter(n => n.flags.editable).map(n => ({id:n.id, text:n.text}));
 
 任务默认不限制 Step 数、累计 RPC 次数或本地对话字节数，持续到模型完成、调用出错或用户按 Ctrl-C。只有显式传入 `--max-steps N` 时才限制 Step 数，N 可以是任意正整数；`--max-turns` 是同一参数的兼容别名。不设置就没有这一限制。达到显式限制时不会把未完成任务报告成成功。调用按顺序执行，`Promise.all` 不提供真实并发。
 
-worker 每次重新启动、清空环境，没有 shell、文件、模块加载器、任意网络或计时器接口。父进程在总期限到达时杀死 worker，包括它阻塞等待 host 的情况。已经送达设备的动作不能撤销，断线/超时后应先检查现状，不能盲目重试。
+worker 每次重新启动、清空环境，没有 shell、文件、任意网络、原生模块或计时器接口；ES 模块只从父进程固定的内存源码包加载。父进程在总期限到达时杀死 worker，包括它阻塞等待 host 的情况。已经送达设备的动作不能撤销，断线/超时后应先检查现状，不能盲目重试。
+
+## JS 模块与离线迭代
+
+PTC 入口仍是异步函数体；通过动态导入使用 ES 模块，入口不能直接写静态 `import` 声明：
+
+```javascript
+const {ui} = await import("@gui-use/ui");
+const snapshot = await ui.snapshot({filter:"visible",max_nodes:100});
+const popup = ui.topmostWindow(snapshot);
+return ui.summarize(ui.windowNodes(snapshot, popup)).filter(n => n.text || n.desc);
+```
+
+内置 `@gui-use/ui` 提供自动收集全部快照页、精确选择器、唯一匹配、祖先/后代、顶层窗口及精简节点信息。`ui.tap(selector)`、`ui.longPress(selector)`、`ui.act(selector,action,text?)` 每次先捕获新快照、要求唯一匹配、只执行一次动作，不因超时或错误自动重试。纯查询函数的参数属于已捕获快照，不是实时元素句柄，不能把其中的节点跨新快照保留。筛选字段为 text、desc、label（text 或 desc）、viewId、className、windowId、action、editable、clickable、visible；未知字段、歧义或不完整快照会报错，不隐式选第一个节点。
+
+`ptc.modules()` 返回模块目录（名称、源码 SHA-256、说明）；`ptc.help(name)` 按需读取接口说明，`ptc.bundle` 是本次运行固定源码包的 SHA-256。模块初始化和共享状态只在一次代码执行内有效，只有显式 JSON `state` 可跨成功执行保留。
+
+### 本地模块工作区
+
+用 `--module-dir PATH` 显式授权一个含 `modules.json` 的目录。父进程只读取清单中登记的 JS 源文件，不自动遍历目录、不搜索 npm、不读取任意相对文件。清单结构和可直接修改的例子见仓库的 `ptc/README.md`。本地模块名必须是 `@local/...js` 或 `@local/...mjs`；可以静态/动态导入其他已登记模块，相对导入不能逃出所在命名空间。文件路径不允许绝对路径、上级目录或符号链接。本地模块不能覆盖内置命名空间。
+
+```bash
+target/debug/gui-use-agent --module-dir ptc modules
+target/debug/gui-use-agent --module-dir ptc exec --file examples/ptc/modules.js
+```
+
+内置库随二进制提供，修改内置实现需要重新编译；仓库 `ptc/modules.json` 同时将工作副本登记为 `@local/ui.js`，使用这个名称即可改 JS 后直接重新运行，不需要 Rust 或 Android 重编译。模块在每次 CLI 运行开始时固定：运行中的模型 Step 和后台任务不热更新，重新运行 CLI 才读取改动。
+
+每个模块最多 128 KiB 源码、8 KiB 说明，最多 128 个模块，总包最多 512 KiB；这些是单个运行时输入的资源保护，不限制整任务 Step/RPC 数。加载模块不会赋予额外权限：所有 RPC 仍经过 Rust broker 和 Android 安全检查。
+
+### 离线测试
+
+测试执行同一 QuickJS worker，无需模型、手机、host、ADB 或 API key。`@gui-use/assert` 提供 assert/equal/throws/rejects。以下命令分别验证纯查询和分页后重新定位的模拟操作：
+
+```bash
+target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/query.js
+target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/menu.js --fixture ptc/tests/menu.fixture.json
+```
+
+fixture 是 `{calls:[{method,params,result|error}]}`，依次严格核对 method 和完整参数对象。不提供 fixture 时不允许任何 RPC；缺少预期调用、额外调用、参数不符都会失败，即使脚本捕获了不匹配错误也不能通过。模拟后端不连接真实设备，也没有回退路径。成功表示断言和模拟交互符合预期，不证明真实应用操作成功；报告明确标记 `execution_mode:"offline_fixture"`。
+
+报告包含固定包哈希及实际加载模块的名称/源码哈希；模块错误包含逻辑源码名称和调用栈。`--log-file` 每个 executor 记录一次完整固定源码包，逐次执行记录 bundle ID；Inspector 可以展开当时的模块源码，而不是误读磁盘上已修改的实现。源码与测试 fixture 可能包含敏感业务信息，应与详细日志一样谨慎处理。
+
+本地源码目录应由用户控制。这是受控加载，不是防御恶意本机进程的内核沙箱；不支持 agent 自动修改、安装 npm 包或自动激活候选库。迭代流程为：改工作区 JS → 离线测试 → 显式重新运行 → 经授权的真机验证。
 
 这些是原型的能力隔离和资源约束，**不是内核级沙箱**，不防御 QuickJS 或原生依赖漏洞。运行真正敌对代码还需要容器/OS 沙箱。PTC 也不是数据脱敏机制：模型主动打印的界面和通知内容仍会发往所配置的服务；提示注入防御不能只靠 system prompt。
 
@@ -219,3 +262,10 @@ just test-ptc-device SERIAL
 离线测试使用脚本化模型 HTTP 服务和模拟 host，验证模型→提交后台任务→统一事件→读取精简报告的循环、运行中查询和取消、事件游标及结果保留、状态保持、裁剪、错误修正、权限、输出/时间/内存预算和私有图片文件。host 测试验证事件长轮询及本地断开向手机传播取消。它验证实现链路，不等同于真实模型自主完成任务的成功率测试。
 
 真机测试只操作明确选定的 OPPO 和本应用测试页，复用现有测试脚本的配置恢复/进程清理。无模型执行器测试不会访问远程模型。
+# PTC 包与内置资源
+
+仓库 `ptc/` 下的源码、说明和测试资源自动嵌入 agent，默认通过 `@gui-use/ui`、`@gui-use/assert`、`@gui-use/qq` 使用，不需要仓库目录。`builtin [路径]` 离线列出/读取内置文件；`test-builtin 路径 [--fixture 路径]` 运行嵌入测试。
+
+`--ptc-dir PATH` 显式授予用户 PTC 工作区，并向模型提供 `ptc_workspace` 工具及维护提示词。模型可创建 `@user/<包名>`，候选编辑 → 严格离线测试 → 空闲边界激活，失败不替换已激活版本；回滚重新测试历史版本，不覆盖候选文件。QuickJS 不获得磁盘权限。每个提交的脚本固定源码 bundle，修改/激活不影响已提交任务。`--module-dir` 仅用于显式开发副本。
+
+包清单、维护 API、安全边界、限制和离线命令见 `ptc/README.md`。不默认启用真机测试；通过 mock 不代表业务完成或动作授权。

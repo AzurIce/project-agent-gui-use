@@ -14,6 +14,8 @@ use tracing::Instrument;
 
 use crate::{
     logging::RpcTrace,
+    modules::{Bundle, ModuleInfo, ModuleRef},
+    offline::Fixture,
     worker::{self, CODE_LIMIT, FRAME_LIMIT},
 };
 
@@ -46,6 +48,9 @@ pub struct Report {
     pub error: Option<String>,
     pub artifacts: Vec<String>,
     pub stats: Stats,
+    pub module_bundle: String,
+    pub modules: Vec<ModuleRef>,
+    pub execution_mode: &'static str,
 }
 
 impl Report {
@@ -59,23 +64,59 @@ impl Report {
             error: Some(error.into()),
             artifacts: vec![],
             stats: Stats::default(),
+            module_bundle: String::new(),
+            modules: Vec::new(),
+            execution_mode: "device",
         }
     }
 }
 
 pub struct Executor {
+    pub workspace: Option<crate::workspace::Workspace>,
     pub config: Config,
     state: Value,
     screenshot_index: usize,
+    modules: Bundle,
+    logged_modules: bool,
+    fixture: Option<Fixture>,
 }
 
 impl Executor {
     pub fn new(config: Config) -> Self {
         Self {
+            workspace: None,
             config,
             state: json!({}),
             screenshot_index: 0,
+            modules: Bundle::default(),
+            logged_modules: false,
+            fixture: None,
         }
+    }
+
+    pub fn with_modules(mut self, modules: Bundle) -> Self {
+        self.modules = modules;
+        self
+    }
+
+    pub fn bundle(&self) -> Bundle {
+        self.modules.clone()
+    }
+
+    pub fn set_modules(&mut self, modules: Bundle) {
+        if self.modules.id() != modules.id() {
+            self.logged_modules = false;
+        }
+        self.modules = modules;
+    }
+
+    pub fn with_fixture(mut self, fixture: Fixture) -> Self {
+        self.fixture = Some(fixture);
+        self
+    }
+
+    pub fn module_catalog(&self) -> Vec<ModuleInfo> {
+        self.modules.catalog()
     }
 
     pub async fn execute(&mut self, code: &str) -> Report {
@@ -90,10 +131,25 @@ impl Executor {
         cancel: &mut watch::Receiver<bool>,
     ) -> Report {
         let started = Instant::now();
+        let bundle_id = self.modules.id();
+        if !self.logged_modules {
+            tracing::debug!(target: crate::logging::RECORD_TARGET, event = "modules.bundle", bundle_id,
+                modules = %crate::logging::redacted(&serde_json::to_value(&self.modules).expect("serializable modules")),
+                "Pinned PTC module source bundle (no filesystem access in worker)");
+            self.logged_modules = true;
+        }
         tracing::debug!(target: crate::logging::RECORD_TARGET, event = "ptc.code", code,
+            module_bundle = %bundle_id,
             state = %crate::logging::redacted(&self.state), "PTC source and initial state");
         if code.len() > CODE_LIMIT {
-            return Report::failure("Code exceeds 32 KiB");
+            let mut report = Report::failure("Code exceeds 32 KiB");
+            report.module_bundle = bundle_id;
+            report.execution_mode = if self.fixture.is_some() {
+                "offline_fixture"
+            } else {
+                "device"
+            };
+            return report;
         }
         let mut stats = Stats::default();
         let mut artifacts = Vec::new();
@@ -105,16 +161,39 @@ impl Executor {
         };
         let mut report = match execution {
             Some(Ok(Ok(output))) => {
-                self.state = output.state;
+                let fixture_error = self
+                    .fixture
+                    .as_ref()
+                    .and_then(|fixture| fixture.verify().err())
+                    .map(|e| e.to_string());
+                let error = output.error.or(fixture_error);
+                if error.is_none() {
+                    self.state = output.state;
+                }
+                let catalog = self.modules.catalog();
                 Report {
-                    ok: output.error.is_none(),
+                    ok: error.is_none(),
                     cancelled: false,
                     result: output.result,
                     output: output.output,
                     truncated: output.truncated,
-                    error: output.error,
+                    error,
                     artifacts: vec![],
                     stats: Stats::default(),
+                    module_bundle: bundle_id.clone(),
+                    modules: catalog
+                        .into_iter()
+                        .filter(|info| output.modules_loaded.contains(&info.name))
+                        .map(|info| ModuleRef {
+                            name: info.name,
+                            sha256: info.sha256,
+                        })
+                        .collect(),
+                    execution_mode: if self.fixture.is_some() {
+                        "offline_fixture"
+                    } else {
+                        "device"
+                    },
                 }
             }
             Some(Ok(Err(_))) => {
@@ -133,6 +212,12 @@ impl Executor {
         };
         stats.elapsed_ms = started.elapsed().as_millis();
         report.artifacts = artifacts;
+        report.module_bundle = bundle_id;
+        report.execution_mode = if self.fixture.is_some() {
+            "offline_fixture"
+        } else {
+            "device"
+        };
         report.stats = stats;
         loop {
             let length = serde_json::to_vec(&report).unwrap_or_default().len();
@@ -178,8 +263,14 @@ impl Executor {
             code: code.into(),
             state: self.state.clone(),
             timeout_ms: self.config.timeout_ms,
+            modules: self.modules.clone(),
         };
-        stdin.write_all(&serde_json::to_vec(&input)?).await?;
+        let input = serde_json::to_vec(&input)?;
+        ensure!(
+            input.len() < worker::INPUT_LIMIT,
+            "Worker input exceeds module/state/code frame limit"
+        );
+        stdin.write_all(&input).await?;
         stdin.write_all(b"\n").await?;
         stdin.flush().await?;
         loop {
@@ -246,6 +337,11 @@ impl Executor {
             method != "notification.reply" || self.config.allow_notification_reply,
             "Notification replies are disabled; user must enable --allow-notification-reply"
         );
+        if let Some(fixture) = &mut self.fixture {
+            let response = fixture.call(method, &params)?;
+            stats.rpc_response_bytes += serde_json::to_vec(&response)?.len();
+            return Ok(response);
+        }
         let mut response = server::control(
             &self.config.directory,
             ControlRequest {

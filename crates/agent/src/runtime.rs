@@ -127,6 +127,7 @@ impl Shared {
 }
 
 struct Job {
+    modules: crate::modules::Bundle,
     id: String,
     code: String,
     cancel: watch::Receiver<bool>,
@@ -136,6 +137,10 @@ struct Job {
 /// Owns all background work. Dropping it aborts the actor and event monitor;
 /// the executor's kill-on-drop worker and host disconnect cancellation clean up.
 pub struct Runtime {
+    workspace: Option<crate::workspace::Workspace>,
+    base: crate::modules::Bundle,
+    worker: std::path::PathBuf,
+    timeout: u64,
     shared: Arc<Shared>,
     jobs: mpsc::Sender<Job>,
     actor: JoinHandle<()>,
@@ -152,6 +157,10 @@ impl Drop for Runtime {
 
 impl Runtime {
     pub async fn new(mut executor: Executor) -> Result<Self> {
+        let workspace = executor.workspace.clone();
+        let base = executor.bundle();
+        let worker = executor.config.worker.clone();
+        let timeout = executor.config.timeout_ms;
         let directory = executor.config.directory.clone();
         let device = executor.config.device.clone();
         let baseline = device_events(&directory, &device, None, 0).await?;
@@ -170,6 +179,7 @@ impl Runtime {
                     }
                     let task_span =
                         tracing::info_span!(parent: &job.span, "task", task_id = %job.id);
+                    executor.set_modules(job.modules);
                     let report = executor
                         .execute_cancellable(&job.code, &mut job.cancel)
                         .instrument(task_span)
@@ -249,6 +259,10 @@ impl Runtime {
             }
         }.with_current_subscriber());
         Ok(Self {
+            workspace,
+            base,
+            worker,
+            timeout,
             shared,
             jobs,
             actor,
@@ -274,6 +288,10 @@ impl Runtime {
         let (cancel, receiver) = watch::channel(false);
         self.jobs
             .try_send(Job {
+                modules: match &self.workspace {
+                    Some(workspace) => workspace.bundle(&self.base)?,
+                    None => self.base.clone(),
+                },
                 id: id.clone(),
                 code,
                 cancel: receiver,
@@ -458,6 +476,11 @@ impl Runtime {
                     self.wait_task(&id.task_id, id.wait_ms.unwrap_or(30000)).await
                 }
                 "task_cancel" => self.cancel(&serde_json::from_str::<Id>(arguments)?.task_id),
+                "ptc_workspace" => {
+                    let request: crate::workspace::Request = serde_json::from_str(arguments)?;
+                    if request.changes_active() { ensure!(self.active().is_none(), "Cannot activate while a PTC task is active"); }
+                    self.workspace.as_ref().context("No --ptc-dir granted")?.handle(request, &self.base, &self.worker, self.timeout).await
+                },
                 _ => bail!("Unknown tool; no code executed"),
             }
         }

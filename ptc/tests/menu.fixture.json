@@ -1,0 +1,33 @@
+{
+  "calls": [
+    {
+      "method": "ui.snapshot",
+      "params": {"filter":"visible","max_nodes":2},
+      "result": {
+        "seq": 10, "package_name": "local.fixture",
+        "windows": [{"id":2,"layer":1,"focused":false},{"id":1,"layer":0,"focused":true}],
+        "nodes": [{"id":"s1-base","parent":null,"window_id":1},{"id":"s1-popup","parent":null,"window_id":2}],
+        "next":"page-2", "truncated":true, "truncation_reasons":["page_size"]
+      }
+    },
+    {
+      "method": "ui.snapshot", "params": {"cursor":"page-2"},
+      "result": {
+        "seq": 10, "package_name": "local.fixture",
+        "windows": [{"id":2,"layer":1,"focused":false},{"id":1,"layer":0,"focused":true}],
+        "nodes": [{"id":"s1-button","parent":"s1-popup","window_id":2,"text":"Choose locally","actions":["click"]}],
+        "next":null, "truncated":false, "truncation_reasons":[]
+      }
+    },
+    {
+      "method": "ui.snapshot", "params": {},
+      "result": {
+        "seq": 11, "package_name": "local.fixture",
+        "windows": [{"id":2,"layer":1,"focused":false},{"id":1,"layer":0,"focused":true}],
+        "nodes": [{"id":"s2-button","parent":null,"window_id":2,"text":"Choose locally","actions":["click"]}],
+        "next":null, "truncated":false, "truncation_reasons":[]
+      }
+    },
+    {"method":"ui.tap","params":{"node":"s2-button"},"result":{"performed":true}}
+  ]
+}

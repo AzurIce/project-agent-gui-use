@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use crate::logging::{RECORD_TARGET, redacted};
 
 pub struct Model {
+    workspace: bool,
     client: Client,
     endpoint: Url,
     name: String,
@@ -44,6 +45,7 @@ impl Model {
             .connect_timeout(Duration::from_secs(15))
             .build()?;
         Ok(Self {
+            workspace: false,
             client,
             endpoint: base,
             name,
@@ -56,6 +58,11 @@ impl Model {
     /// an explicit switch and requires reasoning_content to be retained in history.
     pub fn with_thinking(mut self, enabled: bool) -> Self {
         self.thinking = Some(enabled);
+        self
+    }
+
+    pub fn with_workspace(mut self, enabled: bool) -> Self {
+        self.workspace = enabled;
         self
     }
 
@@ -96,7 +103,7 @@ impl Model {
 
     async fn request(&self, messages: &[Value]) -> Result<Value> {
         let mut body = json!({"model":self.name,"messages":messages,"stream":false,
-            "tools":crate::api::tools(),
+            "tools":crate::api::tools_with_workspace(self.workspace),
             "tool_choice":"auto","parallel_tool_calls":false});
         if let Some(enabled) = self.thinking {
             body["thinking"] = json!({"type":if enabled { "enabled" } else { "disabled" }});

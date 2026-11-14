@@ -10,7 +10,8 @@ clap = { version = "4", features = ["derive", "env"] }
 gui-use-host = { path = "../host" }
 gui-use-protocol = { path = "../gui-use-protocol" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rquickjs = "0.14"
+rquickjs = { version = "0.14", features = ["loader"] }
+sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }

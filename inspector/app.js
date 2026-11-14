@@ -282,6 +282,17 @@ function renderScripts(step, content) {
     content.append(el('div', {class: 'section-heading'}, [el('h3', {text: `android_code${step.scripts.length > 1 ? ` · ${index + 1}` : ''}`}), badge(report?.ok === false ? '执行失败' : report?.ok === true ? '执行成功' : '未记录结果', report?.ok === false ? 'error' : report?.ok === true ? 'done' : 'partial')]));
     if (typeof script.source?.fields.code === 'string') content.append(codeView(script.source.fields.code, 'javascript', `turn-${step.turn ?? 'local'}-step-${step.step ?? 'exec'}-${index + 1}.js`));
     else content.append(empty('没有记录源码', '请使用 --log-file 生成含 ptc.code 的详细日志。'));
+    if (script.moduleBundle) content.append(lazyDetails(`固定模块包 · ${script.moduleBundle.slice(0, 12)}`, () => {
+      const body = el('div', {}, [el('p', {class:'muted small', text:`Bundle SHA-256：${script.moduleBundle}。源码取自执行日志，不读取当前磁盘上的同名文件。`})]);
+      if (Array.isArray(report?.modules)) body.append(jsonView(report.modules));
+      if (script.moduleSources && typeof script.moduleSources === 'object') {
+        for (const [name, source] of Object.entries(script.moduleSources)) {
+          if (typeof source?.code === 'string') body.append(lazyDetails(name, () => codeView(source.code, 'javascript', name.replaceAll('/', '-'))));
+        }
+      } else body.append(el('p', {class:'muted', text:'此日志缺少对应模块源码，无法重建依赖。'}));
+      return body;
+    }));
+    if (report?.execution_mode === 'offline_fixture') content.append(el('p', {class:'subtle-warning', text:'离线 fixture 测试：这些 RPC 响应来自模拟数据，不是真实设备成功证据。'}));
     if (report?.error) content.append(el('div', {class: 'error-message', text: report.error}));
     if (script.completed) content.append(keyValues([['执行耗时', ms(script.completed.fields.elapsed_ms)], ['RPC 次数', num(script.completed.fields.rpc_calls)], ['原始响应', bytes(script.completed.fields.raw_bytes)], ['模型可见', bytes(script.completed.fields.result_bytes)]]));
     if (report && typeof report === 'object') {

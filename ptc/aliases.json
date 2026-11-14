@@ -1,0 +1,7 @@
+{
+  "@gui-use/ui": "@gui-use/ui/index.js",
+  "@gui-use/assert": "@gui-use/assert/index.js",
+  "@gui-use/qq": "@gui-use/apps/qq/index.js",
+  "@local/ui.js": "@gui-use/ui/index.js",
+  "@local/qq.js": "@gui-use/apps/qq/index.js"
+}

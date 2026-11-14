@@ -1,0 +1,5 @@
+{
+  "description": "countText(snapshot, text): count exact visible text matches using @gui-use/ui; pure, no device actions.",
+  "entry": "index.js",
+  "tests": [{"file": "tests/count.js"}]
+}

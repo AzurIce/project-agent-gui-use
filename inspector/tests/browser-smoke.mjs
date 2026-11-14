@@ -119,9 +119,27 @@ try {
   await page.getByRole('tab', {name: 'PTC 脚本', exact: false}).focus();
   await page.keyboard.press('ArrowRight');
   assert.equal(await page.getByRole('tab', {name: '模型', exact: false}).getAttribute('aria-selected'), 'true');
+  const scoped = {session_id:'module-test',turn:1,step:1};
+  const moduleEvent = (event, fields) => JSON.stringify({timestamp:'2026-11-13T00:00:00Z',level:'DEBUG',target:'gui_use_agent::record',span:{name:'step',...scoped},fields:{event,...fields}});
+  const moduleCode = 'export const answer = 42; // <img src=x onerror=globalThis.pwned=true>';
+  const modulesLog = [
+    moduleEvent('session.started',{}),
+    moduleEvent('modules.bundle',{bundle_id:'test-bundle',modules:JSON.stringify({sources:{'@local/helper.js':{code:moduleCode,description:'test'}}})}),
+    moduleEvent('ptc.code',{code:"return (await import('@local/helper.js')).answer;",module_bundle:'test-bundle'}),
+    moduleEvent('ptc.result',{report:JSON.stringify({ok:true,result:42,execution_mode:'offline_fixture',module_bundle:'test-bundle',modules:[{name:'@local/helper.js',sha256:'source-hash'}]})}),
+    moduleEvent('session.completed',{elapsed_ms:1}),
+  ].join('\n');
+  await page.locator('#files').setInputFiles([{name:'module-test.jsonl',mimeType:'text/plain',buffer:Buffer.from(modulesLog)}]);
+  await page.locator('#detail-content details').filter({hasText:'固定模块包'}).locator('summary').first().click();
+  await page.locator('#detail-content details').filter({hasText:'@local/helper.js'}).locator('summary').filter({hasText:'@local/helper.js'}).first().click();
+  await page.locator('#detail-content code').filter({hasText:'export const answer = 42'}).waitFor();
+  assert.match(await page.locator('#detail-content').innerText(), /离线 fixture 测试/);
+  assert.match(await page.locator('#detail-content').innerText(), /source-hash/);
+  assert.match(await page.locator('#detail-content').innerText(), /export const answer = 42/);
+  assert.equal(await page.evaluate(() => globalThis.pwned), undefined);
   assert.equal(network.some(url => !url.startsWith(`${base}/`)), false, 'Unexpected external request');
   assert.deepEqual(errors, []);
-  console.log('Browser smoke passed: directory list, file filtering/open/refresh, sample, scripts, exact source download, model, RPC nodes, search, theme, mobile, multi-file worker, malformed input, XSS, clear, drag/drop, session events, keyboard tabs, no external requests.');
+  console.log('Browser smoke passed: directory list, file filtering/open/refresh, sample, scripts, exact source download, model, RPC nodes, search, theme, mobile, multi-file worker, malformed input, XSS, clear, drag/drop, session events, keyboard tabs, recorded module sources, offline warnings, no external requests.');
 } finally {
   await browser.close();
 }

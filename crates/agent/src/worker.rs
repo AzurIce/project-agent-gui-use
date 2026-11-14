@@ -11,18 +11,25 @@ use rquickjs::{Context, Ctx, Function, Promise, Runtime};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::{api, prefix};
+use crate::{
+    api,
+    modules::{Bundle, MemoryLoader, MemoryResolver},
+    prefix,
+};
 
 pub const CODE_LIMIT: usize = 32 * 1024;
 pub const OUTPUT_LIMIT: usize = 8 * 1024;
 pub const STATE_LIMIT: usize = 64 * 1024;
 pub const FRAME_LIMIT: usize = 128 * 1024;
+pub const INPUT_LIMIT: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 pub struct Input {
     pub code: String,
     pub state: Value,
     pub timeout_ms: u64,
+    #[serde(default)]
+    pub modules: Bundle,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -32,6 +39,7 @@ pub struct Output {
     pub truncated: bool,
     pub error: Option<String>,
     pub state: Value,
+    pub modules_loaded: Vec<String>,
 }
 
 pub fn send(value: &Value) -> Result<()> {
@@ -42,14 +50,14 @@ pub fn send(value: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The stdin reader lives in the worker; no file/module loader is registered with QuickJS.
+/// The stdin reader lives in the worker; only an in-memory module loader is registered.
 pub fn run() -> Result<()> {
     let mut line = String::new();
     io::stdin()
         .lock()
-        .take((FRAME_LIMIT + 1) as u64)
+        .take((INPUT_LIMIT + 1) as u64)
         .read_line(&mut line)?;
-    ensure!(line.len() <= FRAME_LIMIT, "Worker input exceeds limit");
+    ensure!(line.len() <= INPUT_LIMIT, "Worker input exceeds limit");
     let input: Input = serde_json::from_str(&line)?;
     let output = evaluate(input, |method, params| {
         send(&json!({"kind":"rpc","method":method,"params":params}))?;
@@ -73,10 +81,19 @@ where
     F: FnMut(String, Value) -> Result<Value> + 'static,
 {
     ensure!(input.code.len() <= CODE_LIMIT, "Code exceeds 32 KiB");
+    input.modules.validate()?;
     let runtime =
         Runtime::new().map_err(|_| anyhow::anyhow!("Cannot create JavaScript runtime"))?;
     runtime.set_memory_limit(64 * 1024 * 1024);
     runtime.set_max_stack_size(512 * 1024);
+    let loaded = Rc::new(RefCell::new(Vec::new()));
+    runtime.set_loader(
+        MemoryResolver(input.modules.clone()),
+        MemoryLoader {
+            bundle: input.modules.clone(),
+            loaded: loaded.clone(),
+        },
+    );
     let deadline = Instant::now() + Duration::from_millis(input.timeout_ms);
     runtime.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
     let context =
@@ -118,6 +135,23 @@ where
         })?)?;
         ctx.globals().set("__catalog", api::catalog().to_string())?;
         ctx.globals().set("__state", input.state.to_string())?;
+        ctx.globals().set("__modules", serde_json::to_string(&input.modules.catalog()).expect("serializable catalog"))?;
+        ctx.globals().set("__bundle_id", input.modules.id())?;
+        let help_bundle = input.modules.clone();
+        let assets = input.modules.assets.clone();
+        ctx.globals().set("__asset", Function::new(ctx.clone(), move |package: String, path: Option<String>| {
+            let value = match assets.get(&package) {
+                Some(files) => match path { Some(path) => files.get(&path).map(|text| json!({"path":path,"content":text,"sha256":crate::modules::hash(text.as_bytes())})).unwrap_or_else(||json!({"error":"Unknown pinned asset"})), None => json!(files.iter().map(|(path,text)|json!({"path":path,"bytes":text.len(),"sha256":crate::modules::hash(text.as_bytes())})).collect::<Vec<_>>()) },
+                None => json!({"error":"Unknown pinned package"}),
+            }; value.to_string()
+        })?)?;
+        ctx.globals().set("__module_help", Function::new(ctx.clone(), move |name: String| {
+            let value = help_bundle.resolve("", &name).map(|canonical| {
+                let info = help_bundle.catalog().into_iter().find(|info| info.name == canonical).expect("registered module");
+                serde_json::to_value(info).expect("serializable module")
+            }).unwrap_or_else(|e| json!({"error":e.to_string()}));
+            value.to_string()
+        })?)?;
         ctx.globals().set("__help", Function::new(ctx.clone(), |name: String| api::help(&name).to_string())?)?;
         ctx.eval::<(), _>(include_str!("runtime.js"))?;
         let source = format!("(async () => {{ const result = await (async () => {{\n{}\n}})(); return JSON.stringify({{result: result === undefined ? null : result, state}}); }})()", input.code);
@@ -167,6 +201,7 @@ where
         truncated,
         error,
         state: next_state,
+        modules_loaded: loaded.borrow().clone(),
     })
 }
 
@@ -174,13 +209,11 @@ fn exception_message(ctx: &Ctx<'_>, error: &rquickjs::Error) -> String {
     if error.is_exception() {
         let caught = ctx.catch();
         if let Some(exception) = caught.as_exception() {
-            return prefix(
-                &exception
-                    .message()
-                    .unwrap_or_else(|| "JavaScript exception".into()),
-                1024,
-            )
-            .to_owned();
+            let message = exception
+                .message()
+                .unwrap_or_else(|| "JavaScript exception".into());
+            let stack = exception.stack().unwrap_or_default();
+            return prefix(&format!("{message}\n{stack}"), 1024).to_owned();
         }
         return "JavaScript threw a non-Error value".into();
     }

@@ -34,6 +34,22 @@ test-inspector:
     node --test --test-concurrency=4 inspector/tests/*.test.mjs
     python3 -m unittest discover -s scripts -p test_inspector_server.py
 
+# 离线验证二进制内嵌的源码、测试和 fixture
+test-ptc-builtin:
+    cargo build --locked -p gui-use-agent -j8
+    target/debug/gui-use-agent test-builtin tests/query.js
+    target/debug/gui-use-agent test-builtin tests/menu.js --fixture tests/menu.fixture.json
+    target/debug/gui-use-agent test-builtin tests/qq.js
+    target/debug/gui-use-agent test-builtin tests/qq-menu.js --fixture tests/qq-menu.fixture.json
+
+# 用工作副本模块离线测试 PTC helper，不连接手机或模型
+test-ptc-modules:
+    cargo build --locked -p gui-use-agent -j8
+    target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/query.js
+    target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/menu.js --fixture ptc/tests/menu.fixture.json
+    target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/qq.js
+    target/debug/gui-use-agent --module-dir ptc test --file ptc/tests/qq-menu.js --fixture ptc/tests/qq-menu.fixture.json
+
 # 构建文档站点
 docs: protocol
     notist build

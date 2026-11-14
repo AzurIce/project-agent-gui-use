@@ -8,6 +8,8 @@ use gui_use_agent::{
     api, bootstrap,
     executor::{Config, Executor},
     model::Model,
+    modules::Bundle,
+    offline::Fixture,
     worker,
 };
 
@@ -35,12 +37,28 @@ struct Args {
     /// Record full model/tool payloads and timings as private JSONL. Creates a new file; may contain sensitive content.
     #[arg(long, global = true)]
     log_file: Option<PathBuf>,
+    /// Read an explicit modules.json source allowlist; snapshot once before the task starts.
+    #[arg(long, global = true)]
+    module_dir: Option<PathBuf>,
+    /// Grant a user PTC workspace to the agent; candidates require offline tests before activation.
+    #[arg(long, global = true)]
+    ptc_dir: Option<PathBuf>,
     #[command(subcommand)]
     command: Action,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// List/read embedded repository assets, without a checkout, model or device.
+    Builtin { path: Option<String> },
+    /// Execute an embedded test entry and optional embedded RPC fixture, offline.
+    TestBuiltin {
+        path: String,
+        #[arg(long)]
+        fixture: Option<String>,
+    },
+    /// Offline user workspace request as a JSON object (same API as the model tool).
+    Workspace { request: String },
     /// Run a natural-language task against an OpenAI-compatible chat-completions API.
     Run {
         task: String,
@@ -67,6 +85,16 @@ enum Action {
         #[arg(long)]
         file: PathBuf,
     },
+    /// Execute a PTC test offline, with strict fixture RPCs and no phone/model/host connection.
+    Test {
+        #[arg(long)]
+        file: PathBuf,
+        /// JSON {calls:[{method,params,result|error}]}; omitted means no RPC is allowed.
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+    },
+    /// List pinned module names, SHA-256 hashes and descriptions without a device or model.
+    Modules,
     /// Inspect the Rust-derived API without connecting to a device or model.
     Api { method: Option<String> },
     /// Automatically prepare host/USB connection and keep it available until Ctrl-C.
@@ -127,6 +155,46 @@ async fn run(args: Args) -> Result<()> {
         (100..=120000).contains(&args.code_timeout_ms),
         "Code timeout must be between 100 and 120000 ms"
     );
+    let modules = Bundle::load(args.module_dir.as_deref())?;
+    let workspace = args
+        .ptc_dir
+        .as_deref()
+        .map(gui_use_agent::workspace::Workspace::open)
+        .transpose()?;
+    if let Action::Builtin { path } = &args.command {
+        match path {
+            Some(path) => print!("{}", gui_use_agent::embedded::read(path)?),
+            None => println!("{}", gui_use_agent::embedded::catalog()),
+        }
+        return Ok(());
+    }
+    if let Action::Workspace { request } = &args.command {
+        let result = workspace
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("workspace requires --ptc-dir"))?
+            .handle(
+                serde_json::from_str(request)?,
+                &modules,
+                &std::env::current_exe()?,
+                args.code_timeout_ms,
+            )
+            .await?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    if matches!(args.command, Action::Modules) {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&{
+                let modules = match &workspace {
+                    Some(w) => w.bundle(&modules)?,
+                    None => modules.clone(),
+                };
+                serde_json::json!({"bundle":modules.id(),"modules":modules.catalog(),"aliases":modules.aliases,"revisions":modules.revisions})
+            })?
+        );
+        return Ok(());
+    }
     let directory = args.state_dir.unwrap_or_else(|| {
         std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
@@ -144,6 +212,74 @@ async fn run(args: Args) -> Result<()> {
         std::process::id()
     );
     let artifacts = directory.join("agent-artifacts").join(run_id);
+    if let Action::TestBuiltin { path, fixture } = &args.command {
+        let code = gui_use_agent::embedded::read(path)?;
+        let fixture = Fixture::parse(match fixture {
+            Some(path) => gui_use_agent::embedded::read(path)?,
+            None => "{}",
+        })?;
+        let mut executor = Executor::new(Config {
+            worker: std::env::current_exe()?,
+            directory,
+            device: "offline-fixture".into(),
+            artifacts,
+            allow_actions: true,
+            allow_notification_reply: true,
+            timeout_ms: args.code_timeout_ms,
+        })
+        .with_modules(match &workspace {
+            Some(w) => w.bundle(&modules)?,
+            None => modules,
+        })
+        .with_fixture(fixture);
+        let report = executor.execute(code).await;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        ensure!(report.ok, "Embedded offline test failed");
+        return Ok(());
+    }
+    if let Action::Test { file, fixture } = &args.command {
+        let code = read_code(file)?;
+        let fixture = match fixture {
+            Some(path) => {
+                ensure!(
+                    std::fs::metadata(path)?.is_file()
+                        && std::fs::metadata(path)?.len() <= 16 * 1024 * 1024,
+                    "Fixture must be a regular file of at most 16 MiB"
+                );
+                use std::io::Read;
+                let mut fixture = String::new();
+                std::fs::File::open(path)?
+                    .take(16 * 1024 * 1024 + 1)
+                    .read_to_string(&mut fixture)?;
+                ensure!(fixture.len() <= 16 * 1024 * 1024, "Fixture exceeds 16 MiB");
+                Fixture::parse(&fixture)?
+            }
+            None => Fixture::parse("{}")?,
+        };
+        let mut executor = Executor::new(Config {
+            worker: std::env::current_exe()?,
+            directory,
+            device: "offline-fixture".into(),
+            artifacts,
+            // These permit matching MOCK actions only. The fixture backend has no host fallback.
+            allow_actions: true,
+            allow_notification_reply: true,
+            timeout_ms: args.code_timeout_ms,
+        })
+        .with_modules(match &workspace {
+            Some(w) => w.bundle(&modules)?,
+            None => modules.clone(),
+        })
+        .with_fixture(fixture);
+        let work = executor.execute(&code);
+        let report = tokio::select! {
+            report = work => report,
+            _ = tokio::signal::ctrl_c() => anyhow::bail!("Offline test interrupted; worker terminated"),
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        ensure!(report.ok, "Offline PTC test failed");
+        return Ok(());
+    }
     let work = async {
         // Validate the model configuration before touching a phone; don't pay for a
         // model request until host/device preparation has succeeded.
@@ -179,7 +315,8 @@ async fn run(args: Args) -> Result<()> {
                     "请先设置 DEEPSEEK_API_KEY 或 GUI_USE_API_KEY（需要变量内容，不是变量名称）"
                 );
             }
-            let mut configured = Model::new(base_url, model.clone(), key)?;
+            let mut configured =
+                Model::new(base_url, model.clone(), key)?.with_workspace(workspace.is_some());
             if let Some(thinking) = thinking {
                 configured = configured.with_thinking(matches!(thinking, Thinking::Enabled));
             } else if base_url == "https://api.deepseek.com" {
@@ -203,14 +340,15 @@ async fn run(args: Args) -> Result<()> {
             allow_actions: args.allow_actions,
             allow_notification_reply: args.allow_notification_reply,
             timeout_ms: args.code_timeout_ms,
-        });
+        })
+        .with_modules(modules);
+        executor.workspace = workspace.clone();
         match args.command {
             Action::Exec { file } => {
-                ensure!(
-                    std::fs::metadata(&file)?.len() <= worker::CODE_LIMIT as u64,
-                    "Code file exceeds 32 KiB"
-                );
-                let code = std::fs::read_to_string(file)?;
+                if let Some(workspace) = &workspace {
+                    executor.set_modules(workspace.bundle(&executor.bundle())?);
+                }
+                let code = read_code(&file)?;
                 let report = executor.execute(&code).await;
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 ensure!(report.ok, "PTC execution did not complete successfully");
@@ -238,6 +376,20 @@ async fn run(args: Args) -> Result<()> {
         result = work => result,
         _ = tokio::signal::ctrl_c() => anyhow::bail!("Interrupted; PTC worker terminated. Device side effects are not rolled back."),
     }
+}
+
+fn read_code(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    ensure!(
+        std::fs::metadata(path)?.is_file(),
+        "Code entry must be a regular file"
+    );
+    let mut code = String::new();
+    std::fs::File::open(path)?
+        .take(worker::CODE_LIMIT as u64 + 1)
+        .read_to_string(&mut code)?;
+    ensure!(code.len() <= worker::CODE_LIMIT, "Code file exceeds 32 KiB");
+    Ok(code)
 }
 
 #[cfg(test)]

@@ -68,6 +68,75 @@ struct Host {
     changed: Arc<tokio::sync::Notify>,
 }
 
+#[tokio::test]
+async fn workspace_runtime_rejects_busy_activation_and_pins_each_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let _host = host(dir.path()).await;
+    let packages = tempfile::tempdir().unwrap();
+    let workspace = gui_use_agent::workspace::Workspace::open(packages.path()).unwrap();
+    let mut exec = executor(dir.path(), false);
+    exec.workspace = Some(workspace);
+    let mut runtime = Runtime::new(exec).await.unwrap();
+    for (path, content) in [
+        (
+            "demo/package.json",
+            r#"{"description":"runtime fixture","tests":[{"file":"tests/test.js"}]}"#,
+        ),
+        ("demo/index.js", "export const answer=42;"),
+        ("demo/tests/test.js", "return true;"),
+    ] {
+        let result = runtime
+            .call_tool(
+                "ptc_workspace",
+                &json!({"op":"write","path":path,"content":content}).to_string(),
+            )
+            .await;
+        assert_eq!(result["written"], true, "{result}");
+    }
+    let tested = runtime
+        .call_tool("ptc_workspace", r#"{"op":"test","package":"demo"}"#)
+        .await;
+    let result = runtime
+        .call_tool(
+            "ptc_workspace",
+            &json!({"op":"activate","package":"demo","revision":tested["revision"]}).to_string(),
+        )
+        .await;
+    assert_eq!(result["activated"], true, "{result}");
+    runtime.submit("await android.ui.wait({until:'text',value:'slow'}); return (await import('@user/demo')).answer;".into()).unwrap();
+    let result = runtime
+        .call_tool(
+            "ptc_workspace",
+            &json!({"op":"rollback","package":"demo","revision":tested["revision"]}).to_string(),
+        )
+        .await;
+    assert!(
+        result["error"].as_str().unwrap().contains("active"),
+        "{result}"
+    );
+    let read = runtime
+        .call_tool("ptc_workspace", r#"{"op":"read","path":"demo/index.js"}"#)
+        .await;
+    runtime.call_tool("ptc_workspace",&json!({"op":"write","path":"demo/index.js","content":"export const answer=7;","expected":read["sha256"]}).to_string()).await;
+    let status = runtime.wait_task("task-1", 3000).await.unwrap();
+    assert_eq!(status["report"]["result"], 42, "{status}");
+    let tested = runtime
+        .call_tool("ptc_workspace", r#"{"op":"test","package":"demo"}"#)
+        .await;
+    let result = runtime
+        .call_tool(
+            "ptc_workspace",
+            &json!({"op":"activate","package":"demo","revision":tested["revision"]}).to_string(),
+        )
+        .await;
+    assert_eq!(result["activated"], true, "{result}");
+    runtime
+        .submit("return (await import('@user/demo')).answer;".into())
+        .unwrap();
+    let status = runtime.wait_task("task-2", 3000).await.unwrap();
+    assert_eq!(status["report"]["result"], 7, "{status}");
+}
+
 impl Host {
     fn emit(&self, kind: &str, data: Value) {
         let mut events = self.events.lock().unwrap();
@@ -823,6 +892,32 @@ async fn every_new_pointer_primitive_is_denied_outside_javascript_without_action
         assert!(!report.ok);
         assert!(report.error.unwrap().contains("Actions are disabled"));
     }
+    assert_eq!(host.calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn imported_helpers_cannot_bypass_broker_permissions_and_report_their_source_hashes() {
+    use gui_use_agent::modules::{Bundle, Source};
+    let directory = tempfile::tempdir().unwrap();
+    let host = host(directory.path()).await;
+    let mut modules = Bundle::default();
+    modules.sources.insert(
+        "@local/action.js".into(),
+        Source {
+            code: "export async function act(){return android.ui.tap({x:1,y:1});}".into(),
+            description: "test permission boundary".into(),
+        },
+    );
+    let id = modules.id();
+    let mut executor = executor(directory.path(), false).with_modules(modules);
+    let report = executor
+        .execute("const {act}=await import('@local/action.js'); await act();")
+        .await;
+    assert!(!report.ok);
+    assert!(report.error.unwrap().contains("Actions are disabled"));
+    assert_eq!(report.module_bundle, id);
+    assert_eq!(report.modules[0].name, "@local/action.js");
+    assert_eq!(report.modules[0].sha256.len(), 64);
     assert_eq!(host.calls.load(Ordering::Relaxed), 0);
 }
 

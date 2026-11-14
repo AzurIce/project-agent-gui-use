@@ -1,0 +1,32 @@
+{
+  "modules": {
+    "@local/qq.js": {
+      "path": "apps/qq.js",
+      "description": "QQ adapter: qq.summary() for compact evidence; qq.inspect(), qq.readChat({title,kind:'private'|'group'}), qq.openChat(expected), qq.backToConversations(), qq.openMessageMenu(expected,{text,sender:'peer'|'self',senderName?},{mode:'semantic'|'physical'}?), qq.menuPage(expected,'next'|'previous'). Exact page/contact/message ownership checks; refuses to leave a nonempty draft; no send, poke, reaction or destructive menu selection APIs. Snapshot-bound row IDs are diagnostic only. Also exports inspectSnapshot(snapshot), findMessage(analysis,selector), summarize(analysis,options?), createQq(device,profile?)."
+    },
+    "@local/qq/index.js": {
+      "path": "apps/qq/index.js", "description": "QQ adapter implementation; use @local/qq.js for the public API."
+    },
+    "@local/qq/profile.js": {
+      "path": "apps/qq/profile.js", "description": "Observed QQ accessibility profile; configurable IDs, no stable-version promise."
+    },
+    "@local/qq/inspect.js": {
+      "path": "apps/qq/inspect.js", "description": "Pure QQ page/message/menu/search analysis used by @local/qq.js."
+    },
+    "@local/qq/tree.js": {
+      "path": "apps/qq/tree.js", "description": "Internal bounded QQ tree analysis and explicit diagnostic errors."
+    },
+    "@local/ui.js": {
+      "path": "ui/index.js",
+      "description": "Editable UI helper implementation. Same exports as @gui-use/ui. This manifest reads the working copy at CLI startup; changes need no Rust rebuild."
+    },
+    "@local/example/index.js": {
+      "path": "examples/index.js",
+      "description": "readMenu(): collect snapshot pages and return compact labels from the topmost application window. Example wrapper, no UI side effects."
+    },
+    "@local/example/labels.js": {
+      "path": "examples/labels.js",
+      "description": "labels(nodes): compact text/description labels. Used through a relative ESM import."
+    }
+  }
+}

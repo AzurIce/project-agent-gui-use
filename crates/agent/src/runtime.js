@@ -1,5 +1,13 @@
 "use strict";
 const state = JSON.parse(__state);
+const moduleCatalog = JSON.parse(__modules);
+const ptc = Object.freeze({
+    bundle: __bundle_id,
+    assets: (packageName = "@gui-use") => JSON.parse(__asset(packageName, null)),
+    asset: (packageName, path) => JSON.parse(__asset(packageName, path)),
+    modules: () => moduleCatalog.map(info => ({...info})),
+    help: name => JSON.parse(__module_help(name)),
+});
 const android = {app: {}, ui: {}, notification: {}, host: {}};
 const catalog = JSON.parse(__catalog);
 for (const {name} of catalog) {

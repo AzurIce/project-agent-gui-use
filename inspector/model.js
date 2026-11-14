@@ -163,6 +163,15 @@ export function buildSessions(events) {
   return [...sessions.values()].map(session => {
     delete session._steps;
     session.steps.forEach(finishStep);
+    session.moduleBundles = session.events.filter(event => event.type === 'modules.bundle').map(event => ({
+      id: event.fields.bundle_id,
+      sources: decode(event.fields.modules)?.sources ?? null,
+    }));
+    for (const step of session.steps) for (const script of step.scripts) {
+      const report = decode(script.result?.fields.report);
+      script.moduleBundle = script.source?.fields.module_bundle ?? report?.module_bundle ?? null;
+      script.moduleSources = session.moduleBundles.find(bundle => bundle.id === script.moduleBundle)?.sources ?? null;
+    }
     const tasks = new Map();
     for (const event of session.events) {
       const id = event.scope.task_id ?? event.fields.task_id;

@@ -1,0 +1,48 @@
+{
+  "calls": [
+    {
+      "method":"ui.snapshot", "params":{"filter":"visible"},
+      "result":{
+        "package_name":"com.tencent.mobileqq", "seq":1, "next":null, "truncated":false, "truncation_reasons":[],
+        "window":{"id":1,"parent_id":null,"layer":0,"bounds":{"left":0,"top":0,"right":1080,"bottom":2354}},
+        "windows":[{"id":1,"parent_id":null,"layer":0,"bounds":{"left":0,"top":0,"right":1080,"bottom":2354}}],
+        "nodes":[
+          {"id":"root","parent":null,"window_id":1},
+          {"id":"title","parent":"root","window_id":1,"view_id":"com.tencent.mobileqq:id/3s7","text":"Fixture friend"},
+          {"id":"input","parent":"root","window_id":1,"view_id":"com.tencent.mobileqq:id/input","flags":{"editable":true}},
+          {"id":"send","parent":"root","window_id":1,"view_id":"com.tencent.mobileqq:id/send_btn","text":"发送"},
+          {"id":"settings","parent":"root","window_id":1,"desc":"聊天设置"},
+          {"id":"private","parent":"root","window_id":1,"desc":"查看 TA 的虚拟形象"},
+          {"id":"history","parent":"root","window_id":1,"class_name":"androidx.recyclerview.widget.RecyclerView"},
+          {"id":"row","parent":"history","window_id":1},
+          {"id":"avatar","parent":"row","window_id":1,"desc":"Fixture friend的资料卡","bounds":{"left":40,"top":500,"right":160,"bottom":620}},
+          {"id":"bubble","parent":"row","window_id":1,"view_id":"com.tencent.mobileqq:id/p66","actions":["long_click"]},
+          {"id":"text","parent":"bubble","window_id":1,"view_id":"com.tencent.mobileqq:id/mjn","text":"Hello"}
+        ]
+      }
+    },
+    {"method":"ui.act","params":{"node":"bubble","action":"long_click"},"result":{"accepted":true,"changed":true}},
+    {"method":"ui.wait","params":{"until":"idle","timeout_ms":5000},"result":{"matched":true}},
+    {
+      "method":"ui.snapshot", "params":{"filter":"visible"},
+      "result":{
+        "package_name":"com.tencent.mobileqq", "seq":2, "next":null, "truncated":false, "truncation_reasons":[],
+        "window":{"id":1,"parent_id":null,"layer":0,"bounds":{"left":0,"top":0,"right":1080,"bottom":2354}},
+        "windows":[{"id":2,"parent_id":1,"layer":1,"bounds":{"left":30,"top":400,"right":900,"bottom":900}},{"id":1,"parent_id":null,"layer":0,"bounds":{"left":0,"top":0,"right":1080,"bottom":2354}}],
+        "nodes":[
+          {"id":"new-root","parent":null,"window_id":1},
+          {"id":"new-title","parent":"new-root","window_id":1,"view_id":"com.tencent.mobileqq:id/3s7","text":"Fixture friend"},
+          {"id":"new-input","parent":"new-root","window_id":1,"view_id":"com.tencent.mobileqq:id/input","flags":{"editable":true}},
+          {"id":"new-send","parent":"new-root","window_id":1,"view_id":"com.tencent.mobileqq:id/send_btn","text":"发送"},
+          {"id":"new-settings","parent":"new-root","window_id":1,"desc":"聊天设置"},
+          {"id":"new-private","parent":"new-root","window_id":1,"desc":"查看 TA 的虚拟形象"},
+          {"id":"popup","parent":null,"window_id":2},
+          {"id":"copy-click","parent":"popup","window_id":2,"actions":["click"]},
+          {"id":"copy","parent":"copy-click","window_id":2,"text":"复制"},
+          {"id":"forward-click","parent":"popup","window_id":2,"actions":["click"]},
+          {"id":"forward","parent":"forward-click","window_id":2,"text":"转发"}
+        ]
+      }
+    }
+  ]
+}

@@ -7,6 +7,7 @@ fn run(code: &str) -> gui_use_agent::worker::Output {
             code: code.into(),
             state: json!({}),
             timeout_ms: 500,
+            modules: Default::default(),
         },
         |_, _| panic!("No RPC expected"),
     )
@@ -15,7 +16,7 @@ fn run(code: &str) -> gui_use_agent::worker::Output {
 
 #[test]
 fn only_selected_values_leave_the_runtime_and_state_is_separate() {
-    let output = evaluate(Input { code: "const s = await android.ui.snapshot({filter:'all'}); state.total=s.nodes.length; return s.nodes.filter(n=>n.text==='wanted').map(n=>({text:n.text}));".into(), state: json!({}), timeout_ms: 500 }, |method, params| {
+    let output = evaluate(Input { code: "const s = await android.ui.snapshot({filter:'all'}); state.total=s.nodes.length; return s.nodes.filter(n=>n.text==='wanted').map(n=>({text:n.text}));".into(), state: json!({}), timeout_ms: 500, modules: Default::default() }, |method, params| {
         assert_eq!(method, "ui.snapshot");
         assert_eq!(params, json!({"filter":"all"}));
         Ok(json!({"result":{"nodes":[{"text":"private-unselected-data"},{"text":"wanted"}]}}))
@@ -60,6 +61,7 @@ fn infinite_loops_and_excessive_allocations_are_stopped() {
             code: "while(true) {}".into(),
             state: json!({}),
             timeout_ms: 20,
+            modules: Default::default(),
         },
         |_, _| panic!(),
     )
@@ -89,7 +91,7 @@ fn errors_and_rejected_promises_are_reported_with_no_implicit_return_of_data() {
 
 #[test]
 fn rpc_failures_remain_catchable_errors_with_codes() {
-    let output = evaluate(Input { code: "try { await android.ui.act({node:'stale',action:'click'}); } catch(e) { return {code:e.code,message:e.message}; }".into(), state: json!({}), timeout_ms: 500 }, |_, _| {
+    let output = evaluate(Input { code: "try { await android.ui.act({node:'stale',action:'click'}); } catch(e) { return {code:e.code,message:e.message}; }".into(), state: json!({}), timeout_ms: 500, modules: Default::default() }, |_, _| {
         Ok(json!({"error":{"code":2001,"message":"Node is stale"}}))
     }).unwrap();
     assert_eq!(

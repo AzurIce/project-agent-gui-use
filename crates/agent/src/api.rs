@@ -82,7 +82,25 @@ state is a small JSON object retained across executions, NOT shown to the model 
 Local variables are not retained. Do not store node IDs across snapshots: each new snapshot
 invalidates earlier IDs. UI actions and launch acceptance are not proof of completion;
 verify with ui.wait and a fresh snapshot. Do not retry a side effect blindly after a timeout.
-No shell, filesystem, imports, arbitrary network, process, environment or timers exist.
+No shell, filesystem, arbitrary network, process, environment or timers exist. Only registered
+JavaScript modules can be imported from the pinned in-memory bundle; no npm, URLs or node: APIs.
+Use const {ui} = await import('@gui-use/ui'); to collect all snapshot pages via ui.snapshot(),
+query unique matches with ui.findOne(snapshot,{label:'Copy'}), inspect ancestors/descendants,
+or inspect ui.windowNodes(snapshot,ui.topmostWindow(snapshot)) after a long press.
+ui.tap(selector), ui.longPress(selector), ui.act(selector,action,text?) each capture fresh
+nodes and act ONCE. They never auto-retry side effects. Selectors are exact: text, desc,
+label (text OR desc), viewId, className, windowId, action, editable, clickable, visible.
+Unknown selector keys and ambiguous matches throw. Query helpers refer to their captured
+snapshot, not live elements; never retain their nodes across a fresh snapshot.
+ptc.modules() lists registered names/hashes/descriptions; ptc.help(name) reads documentation.
+Built-in aliases @gui-use/ui, @gui-use/assert and @gui-use/qq are always available.
+ptc.assets('@gui-use') lists pinned repository assets; ptc.asset('@gui-use', 'apps/qq/README.md')
+reads embedded documentation. These helpers also read active @user/<package> assets.
+When an application-specific module is listed, consult its documentation before rebuilding
+the same workflow from raw RPC. Helpers do not grant permission or prove business success.
+ptc.bundle identifies the immutable bundle for this run. Modules/local variables reset each
+execution; only JSON state survives success. Static import declarations do not work in the
+async function body: use await import(...). Relative imports work INSIDE registered modules.
 Calls are serialized, even with Promise.all; sequence dependent UI operations explicitly.
 android.host.devices() returns connected devices. android.host.events() returns this device's
 bounded event history; filter by session and seq. Gaps/reconnects require fresh snapshots.
@@ -150,4 +168,14 @@ pub fn system_prompt(allow_actions: bool, allow_reply: bool) -> String {
         allow_reply,
         brief()
     )
+}
+pub fn tools_with_workspace(enabled: bool) -> Value {
+    let mut tools = tools();
+    if enabled {
+        tools
+            .as_array_mut()
+            .expect("tool array")
+            .push(crate::workspace::tool());
+    }
+    tools
 }

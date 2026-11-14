@@ -181,3 +181,15 @@ test('background terminal events join the originating Step by task_id, not the c
   assert.equal(session.steps[1].label, 'task_status');
   assert.deepEqual(session.controlCalls, {android_code:1, task_status:1});
 });
+
+test('script dependencies come from the recorded pinned bundle, not current working files', () => {
+  const sources = {'@local/helper.js':{code:'export const answer = 42;',description:'test'}};
+  const [session] = buildSessions([
+    event('modules.bundle',{bundle_id:'hash-42',modules:JSON.stringify({sources})}),
+    event('ptc.code',{code:"return (await import('@local/helper.js')).answer;",module_bundle:'hash-42'}),
+    event('ptc.result',{report:JSON.stringify({ok:true,result:42,module_bundle:'hash-42',execution_mode:'offline_fixture',modules:[{name:'@local/helper.js',sha256:'source-hash'}]})}),
+  ]);
+  assert.equal(session.moduleBundles.length,1);
+  assert.equal(session.steps[0].scripts[0].moduleBundle,'hash-42');
+  assert.deepEqual(session.steps[0].scripts[0].moduleSources,sources);
+});
