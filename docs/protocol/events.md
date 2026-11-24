@@ -1,4 +1,4 @@
-#import "../_components/protocol/lib.notc" as protocol;
+#import "../_components/protocol/lib.not" as protocol;
 
 # 事件
 

@@ -85,7 +85,7 @@ cargo run --locked -p gui-use-protocol-codegen
 
 生成产物应随 Rust 定义一起提交。CI 运行 `cargo run --locked -p gui-use-protocol-codegen -- --check`，只比较、不写文件，产物过期时失败。
 
-普通 Android 构建直接运行 `android/gradlew`，只消费已提交的 Kotlin，不运行 Cargo 或生成器。Rust host 编译同样不生成 Kotlin。Notist 的 `.notc` 组件与 SSG extension 消费导出数据来构造页面。
+普通 Android 构建直接运行 `android/gradlew`，只消费已提交的 Kotlin，不运行 Cargo 或生成器。Rust host 编译同样不生成 Kotlin。Notist 的 `.not` 组件与 SSG extension 消费导出数据来构造页面。
 
 ## 类型与 OpenRPC
 

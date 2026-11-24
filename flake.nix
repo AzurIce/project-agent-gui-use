@@ -9,9 +9,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     notist = {
-      # 固定到含 crates/notist-observe/src/timings.html 的版本：更新的 rev 里该文件
-      # 不在 git 树中，Nix 构建会因 include_str! 失败。
-      url = "github:AzurIce/notist/3d17013b60a01a7e53e68bd076540494f4c5549a";
+      url = "github:AzurIce/notist";
       inputs = {
         nixpkgs.follows = "nixpkgs";
         flake-utils.follows = "flake-utils";

@@ -7,6 +7,7 @@ content = "docs"
 theme = "builtins.book"
 directory_urls = true
 copy_content_assets = false
+math_component = "docs/_components/typst/math"
 
 [site.extensions.builtins.book]
 select = true
@@ -14,9 +15,3 @@ select = true
 [site.extensions.protocol]
 command = ["python3", "scripts/notist_protocol.py"]
 watch = ["scripts/notist_protocol.py", "protocol/registry.json"]
-
-[[extensions]]
-kind = "replace"
-imports = { typst = "docs/_components/typst/lib.notc" }
-from = "notist.math"
-to = "typst.math"

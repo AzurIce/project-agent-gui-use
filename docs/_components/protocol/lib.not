@@ -1,0 +1,58 @@
+// Rust 只导出数据；文档注释由 SSG extension 插入 Markdown，字段与类型由此构造。
+fn registry() -> Json {
+    read_json("/protocol/registry.json")
+}
+
+fn index() -> Block {
+    let methods = registry().get("methods").as_list();
+    let rows = for method in methods {
+        let name = method.get("name").as_string("");
+        let params = method.get("params_type").as_string("");
+        let result = method.get("result_type").as_string("");
+        let summary = method.get("summary").as_string("");
+        (raw(name), raw(params), raw(result), text(summary))
+    };
+    table((text("方法"), text("参数"), text("返回"), text("说明")), rows)
+}
+
+fn method_fields(index: Int, key: String) -> Block {
+    let method = registry().get("methods").at(index);
+    field_table(method.get(key).as_list())
+}
+
+fn types() -> Block {
+    let entries = registry().get("types").as_list();
+    blocks(for entry in entries {
+        let name = entry.get("name").as_string("");
+        let fields = entry.get("fields").as_list();
+        heading(3, raw(name)) + field_table(fields)
+    })
+}
+
+fn field_table(fields: List<Json>) -> Block {
+    let rows = for field in fields {
+        let name = field.get("name").as_string("");
+        let ty = field.get("type").as_string("");
+        let required = field.get("required").as_bool(false);
+        let description = field.get("description").as_string("");
+        let label = if required { "是" } else { "否" };
+        (raw(name), raw(ty), text(label), text(description))
+    };
+    table((text("字段"), text("类型"), text("必填"), text("说明")), rows)
+}
+
+fn event_index() -> Block {
+    let events = registry().get("events").as_list();
+    let rows = for event in events {
+        let name = event.get("name").as_string("");
+        let data_type = event.get("data_type").as_string("");
+        let merge = event.get("merge").as_string("");
+        (raw(name), raw(data_type), text(merge))
+    };
+    table((text("事件"), text("数据"), text("合并策略")), rows)
+}
+
+fn event_fields(index: Int) -> Block {
+    let event = registry().get("events").at(index);
+    field_table(event.get("fields").as_list())
+}
