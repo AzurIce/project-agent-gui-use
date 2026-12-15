@@ -1,6 +1,6 @@
 // Rust 只导出数据；文档注释由 SSG extension 插入 Markdown，字段与类型由此构造。
 fn registry() -> Json {
-    read_json("/protocol/registry.json")
+    read_json(p"/protocol/registry.json")
 }
 
 fn index() -> Block {

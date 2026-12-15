@@ -2,11 +2,11 @@
   "nodes": {
     "crane": {
       "locked": {
-        "lastModified": 1789760033,
-        "narHash": "sha256-jtT4yxZpR8seYnlCMMWSSPlFN92zO6ICuZ8pJrmi86k=",
+        "lastModified": 1796168165,
+        "narHash": "sha256-YWX0RjFUUEPLpV0YAtHc9YNWkcR8Y7RDJ97E5Dmo5gE=",
         "owner": "ipetkov",
         "repo": "crane",
-        "rev": "73b980519cefc727a5f6cc8e5c0947a2f9be6edd",
+        "rev": "5b11710bb76ad7a97764dc630775a89d34d8c019",
         "type": "github"
       },
       "original": {
@@ -63,11 +63,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795456260,
-        "narHash": "sha256-litSWGF41Mqd2pZGUBEfL/fKCyEF1htL1ir+7BIaALI=",
+        "lastModified": 1797308264,
+        "narHash": "sha256-fMiuL/NmhOMVEBqvaGdYy52RldqeXgRNqMtLimWr9E0=",
         "owner": "AzurIce",
         "repo": "notist",
-        "rev": "96cb00d5d7af93f5ed37a6b7caa6e2aca09521a0",
+        "rev": "e4f3e51d5abe9eebce6398c7aedc06ac00e7a2ca",
         "type": "github"
       },
       "original": {

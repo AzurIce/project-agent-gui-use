@@ -1,13 +1,22 @@
 [package]
 name = "project-agent-gui-use"
 
+[dependencies]
+pele = { git = "https://github.com/AzurIce/notist-components", subdir = "pele" }
+typst = { git = "https://github.com/AzurIce/notist-components", subdir = "typst" }
+
+[[extensions]]
+kind = "replace"
+imports = { typst = "typst" }
+from = "notist.math"
+to = "typst.math"
+
 [site]
 title = "GUI Use"
 content = "docs"
 theme = "builtins.book"
 directory_urls = true
 copy_content_assets = false
-math_component = "docs/_components/typst/math"
 
 [site.extensions.builtins.book]
 select = true
